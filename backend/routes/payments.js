@@ -335,7 +335,7 @@ router.post('/create-term', [
       const payment = await Payment.findOneAndUpdate(
         { studentId: student._id, year, month },
         {
-          $set: { amountDue },
+          $set: { amountDue, source: 'term' },
           $setOnInsert: { studentId: student._id, userId: student.userId, dueDate }
         },
         { upsert: true, new: true, setDefaultsOnInsert: true, runValidators: true }
@@ -373,9 +373,11 @@ router.put('/:paymentId', [
     if (!payment) return sendError(res, 404, 'Payment record not found');
 
     const { amountDue, notes } = req.body;
-    if (amountDue !== undefined) {
+    if (amountDue !== undefined && amountDue !== payment.amountDue) {
       payment.amountDue = amountDue;
       if (payment.amountPaid > amountDue) payment.amountPaid = amountDue;
+      // Keep the owner's amount even if the student's fee changes later
+      if (payment.source !== 'term') payment.source = 'manual';
     }
     if (typeof notes === 'string') payment.notes = notes.trim();
 

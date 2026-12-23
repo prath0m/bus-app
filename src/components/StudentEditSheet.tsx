@@ -54,10 +54,11 @@ const StudentEditSheet: React.FC<StudentEditSheetProps> = ({ visible, student, o
   };
   const hasErrors = Object.values(errors).some(Boolean);
 
+  const joinDateChanged = joinDate !== toLocalISODate(new Date(student.dateOfJoining));
   const feeChanged =
     period !== student.paymentPeriod ||
     parsedAmount !== student.totalYearlyPayment ||
-    joinDate !== toLocalISODate(new Date(student.dateOfJoining));
+    joinDateChanged;
 
   const save = async () => {
     if (hasErrors) return;
@@ -70,7 +71,8 @@ const StudentEditSheet: React.FC<StudentEditSheetProps> = ({ visible, student, o
         paymentMode: mode,
         paymentPeriod: period,
         totalYearlyPayment: parsedAmount,
-        dateOfJoining: joinDate,
+        // Sending an unchanged date back would reset its stored time of day
+        ...(joinDateChanged ? { dateOfJoining: joinDate } : {}),
       });
       onSaved(updated);
     } catch (error) {

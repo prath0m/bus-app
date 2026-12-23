@@ -7,7 +7,7 @@ const { authenticate, generateToken } = require('../middleware/auth');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const { sendError, handleRouteError, rejectInvalid } = require('../utils/http');
 const { normalizePhone, phoneSuffix, phoneMatchQuery } = require('../utils/phone');
-const { canonicalEmail, emailLookupVariants } = require('../utils/email');
+const { canonicalEmail, emailLookupVariants, findUserByEmail } = require('../utils/email');
 
 const router = express.Router();
 
@@ -103,7 +103,7 @@ router.post('/login', authLimiter, loginValidation, async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    const user = await User.findOne({ email: { $in: emailLookupVariants(email) } }).select('+password');
+    const user = await findUserByEmail(User, email, { select: '+password' });
     if (!user || !(await user.comparePassword(password))) {
       return sendError(res, 401, 'Invalid email or password');
     }

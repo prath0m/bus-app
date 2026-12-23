@@ -44,6 +44,8 @@ Create the first owner account (owners can't sign up in the app):
 npm run create-owner -- --first Ramesh --last Patil --email owner@example.com --mobile 9876543210 --password secret123
 ```
 
+Add `--role admin` to create an admin instead. An admin uses the owner app with its own schools and students, and can also list every user (`GET /api/users`). If the email already has an account, that account gets the role and keeps its password.
+
 ## Tests
 
 ```bash

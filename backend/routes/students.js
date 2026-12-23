@@ -162,7 +162,14 @@ router.put('/:studentId', studentFields(true), async (req, res) => {
       student.schoolId = schoolId;
     }
 
-    const scheduleBefore = [student.paymentPeriod, student.totalYearlyPayment, student.dateOfJoining?.getTime()].join('|');
+    // Bills are monthly, so only the join *month* matters to the schedule; a
+    // name or phone edit must not regenerate anything
+    const scheduleKey = () => {
+      const join = new Date(student.dateOfJoining);
+      return [student.paymentPeriod, student.totalYearlyPayment, join.getFullYear(), join.getMonth()].join('|');
+    };
+    const previous = { paymentPeriod: student.paymentPeriod, totalYearlyPayment: student.totalYearlyPayment };
+    const scheduleBefore = scheduleKey();
 
     if (name !== undefined) student.name = name;
     if (dateOfJoining) student.dateOfJoining = new Date(dateOfJoining);
@@ -178,9 +185,8 @@ router.put('/:studentId', studentFields(true), async (req, res) => {
 
     await student.save();
 
-    const scheduleAfter = [student.paymentPeriod, student.totalYearlyPayment, student.dateOfJoining?.getTime()].join('|');
-    if (scheduleBefore !== scheduleAfter) {
-      await Payment.rebuildUnpaidSchedule(student);
+    if (scheduleKey() !== scheduleBefore) {
+      await Payment.rebuildUnpaidSchedule(student, { previous });
     }
 
     await student.populate('schoolId', SCHOOL_FIELDS);
