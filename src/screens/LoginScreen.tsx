@@ -18,6 +18,7 @@ import { authAPI, LoginData } from '../services/api';
 import { ThemeColors, radius, spacing, shadow } from '../utils/theme';
 import { useAppTheme, useThemedStyles } from '../context/ThemeContext';
 import { AnimatedPressable, FadeInView } from '../components/ui/Animated';
+import { isValidEmail } from '../utils/validation';
 
 const { height } = Dimensions.get('window');
 
@@ -44,13 +45,12 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onNavigateToSignUp, onLoginSu
   }, []);
 
   const handleLogin = async () => {
-    if (!email || !password) {
+    if (!email.trim() || !password) {
       Alert.alert('Error', 'Please fill in all fields');
       return;
     }
 
-    const emailRegex = /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/;
-    if (!emailRegex.test(email)) {
+    if (!isValidEmail(email.trim())) {
       Alert.alert('Error', 'Please enter a valid email address');
       return;
     }
@@ -71,7 +71,6 @@ const LoginScreen: React.FC<LoginScreenProps> = ({ onNavigateToSignUp, onLoginSu
       onLoginSuccess(response.user);
     } catch (error) {
       setLoading(false);
-      console.error('Login error:', error);
 
       let errorTitle = 'Login Failed';
       let errorMessage = 'Login failed. Please try again.';

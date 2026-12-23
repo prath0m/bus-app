@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { View, AppState, AppStateStatus, ActivityIndicator } from 'react-native';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { View, AppState, AppStateStatus, ActivityIndicator, Alert } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import LoginScreen from './src/screens/LoginScreen';
 import SignUpScreen from './src/screens/SignUpScreen';
@@ -15,11 +15,11 @@ import LockScreen from './src/screens/LockScreen';
 import OwnerMapScreen from './src/screens/OwnerMapScreen';
 import ParentHomeScreen from './src/screens/ParentHomeScreen';
 import ParentMapScreen, { ParentMapMode } from './src/screens/ParentMapScreen';
-import { authAPI, User, Student, HomeLocation } from './src/services/api';
+import { authAPI, setUnauthorizedHandler, User, Student, HomeLocation } from './src/services/api';
 import { stopSharing } from './src/utils/liveLocation';
 import { requestNotificationPermission } from './src/utils/notifications';
 import { ThemeProvider, useAppTheme } from './src/context/ThemeContext';
-import { isAppLockEnabled } from './src/utils/appLock';
+import { isAppLockEnabled, disableAppLock } from './src/utils/appLock';
 
 type ScreenType =
   | 'Login' | 'SignUp' | 'Home' | 'Profile' | 'Settings' | 'Payment' | 'Create' | 'Routes' | 'StudentDetail' | 'History' | 'OwnerMap'
@@ -41,7 +41,9 @@ function AppContent() {
   const [currentScreen, setCurrentScreen] = useState<ScreenType>('Login');
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [selectedStudent, setSelectedStudent] = useState<{ student: Student; schoolName: string } | null>(null);
+  const [selectedStudent, setSelectedStudent] = useState<{ student: Student; schoolName: string; returnTo: ScreenType } | null>(null);
+  // Bumped when a student is edited/removed so lists that cached them reload
+  const [dataVersion, setDataVersion] = useState(0);
   const [isLocked, setIsLocked] = useState(false);
   const [homeLocation, setHomeLocation] = useState<HomeLocation | null>(null);
   const [parentMapMode, setParentMapMode] = useState<ParentMapMode>('track');
@@ -129,10 +131,16 @@ function AppContent() {
     setCurrentScreen('ParentMap');
   };
 
+  // Remembers where the student was opened from (Students tab or the Add
+  // tab's school list), so Back returns there instead of always to Students
   const navigateToStudentDetail = (student: Student, schoolName: string) => {
-    setSelectedStudent({ student, schoolName });
+    setSelectedStudent({ student, schoolName, returnTo: currentScreen === 'Create' ? 'Create' : 'Routes' });
     setCurrentScreen('StudentDetail');
   };
+
+  const leaveStudentDetail = useCallback(() => {
+    setCurrentScreen(selectedStudent?.returnTo ?? 'Routes');
+  }, [selectedStudent?.returnTo]);
 
   const navigateBackToHome = () => {
     setCurrentScreen('Home');
@@ -142,13 +150,37 @@ function AppContent() {
     setUser(updatedUser);
   };
 
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
     await stopSharing();
     await authAPI.logout();
     setUser(null);
     setHomeLocation(null);
+    setSelectedStudent(null);
     setIsLocked(false);
     setCurrentScreen('Login');
+  }, []);
+
+  // A 401 on any logged-in request (token expired after JWT_EXPIRES_IN, or
+  // the account was deactivated) returns to the login screen once
+  const sessionExpiredShown = useRef(false);
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      if (sessionExpiredShown.current) return;
+      sessionExpiredShown.current = true;
+      handleLogout().finally(() => {
+        Alert.alert('Session expired', 'Please log in again.', [
+          { text: 'OK', onPress: () => { sessionExpiredShown.current = false; } },
+        ]);
+      });
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [handleLogout]);
+
+  // Forgot PIN: the only way past the lock without it is to log out (and
+  // turn the lock off), so the data stays protected
+  const handleForgotPin = async () => {
+    await disableAppLock();
+    await handleLogout();
   };
 
   // Show loading screen while checking auth status
@@ -164,7 +196,7 @@ function AppContent() {
     return (
       <View style={{ flex: 1, backgroundColor: colors.bg }}>
         <StatusBar style={isDark ? 'light' : 'dark'} />
-        <LockScreen onUnlock={() => setIsLocked(false)} />
+        <LockScreen onUnlock={() => setIsLocked(false)} onForgotPin={handleForgotPin} />
       </View>
     );
   }
@@ -193,6 +225,7 @@ function AppContent() {
         ) : (
           <ParentHomeScreen
             user={user}
+            onUserUpdate={handleUserUpdate}
             homeLocation={homeLocation}
             onHomeLocationLoaded={setHomeLocation}
             onOpenMap={openParentMap}
@@ -218,6 +251,7 @@ function AppContent() {
           onNavigateToPayment={navigateToPayment}
           onNavigateToCreate={navigateToCreate}
           onNavigateToRoutes={navigateToRoutes}
+          onNavigateToSettings={navigateToSettings}
         />
       ) : currentScreen === 'Settings' ? (
         <SettingsScreen 
@@ -247,6 +281,7 @@ function AppContent() {
         />
       ) : currentScreen === 'Create' ? (
         <CreateScreen 
+          key={`create-${dataVersion}`}
           onNavigateToMap={navigateToMap}
           user={user!}
           onBack={navigateBackToHome}
@@ -258,11 +293,20 @@ function AppContent() {
         />
       ) : currentScreen === 'StudentDetail' && selectedStudent ? (
         <StudentDetailScreen
+          key={selectedStudent.student.id}
           onNavigateToMap={navigateToMap}
           student={selectedStudent.student}
           schoolName={selectedStudent.schoolName}
-          user={user ?? undefined}
-          onBack={() => setCurrentScreen('Routes')}
+          user={user!}
+          onBack={leaveStudentDetail}
+          onStudentUpdated={(student) => {
+            setSelectedStudent((prev) => (prev ? { ...prev, student, schoolName: student.school?.schoolName ?? prev.schoolName } : prev));
+            setDataVersion((v) => v + 1);
+          }}
+          onStudentDeleted={() => {
+            setDataVersion((v) => v + 1);
+            leaveStudentDetail();
+          }}
           onNavigateToHome={navigateBackToHome}
           onNavigateToPayment={navigateToPayment}
           onNavigateToCreate={() => setCurrentScreen('Create')}
@@ -271,6 +315,7 @@ function AppContent() {
         />
       ) : currentScreen === 'Routes' ? (
         <RoutesScreen 
+          key={`routes-${dataVersion}`}
           onNavigateToMap={navigateToMap}
           user={user!}
           onBack={navigateBackToHome}

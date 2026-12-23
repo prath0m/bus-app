@@ -1,14 +1,12 @@
 import { Linking, Alert } from 'react-native';
+import { normalizePhone } from './phone';
 
-// Matches the Student model's contactNumber validation (10-15 digits,
-// optional leading +). Bare 10-digit numbers are assumed to be Indian
-// mobile numbers and get the country code prefixed for wa.me.
+// wa.me wants the full international number as digits only. Indian numbers
+// (stored as 10 digits, or older ones saved as 0XXXXXXXXXX / +91...) get the
+// 91 country code; anything else keeps its own.
 export const normalizePhoneForWhatsApp = (raw: string): string => {
-  const digitsOnly = raw.replace(/[^\d]/g, '');
-  if (digitsOnly.length === 10) {
-    return `91${digitsOnly}`;
-  }
-  return digitsOnly;
+  const normalized = normalizePhone(raw);
+  return normalized.length === 10 ? `91${normalized}` : normalized.replace(/\D/g, '');
 };
 
 export interface TemplateVars {

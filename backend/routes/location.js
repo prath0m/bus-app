@@ -1,9 +1,10 @@
 const express = require('express');
-const { body, validationResult } = require('express-validator');
+const { body } = require('express-validator');
 const Student = require('../models/Student');
 const User = require('../models/User');
 const BusLocation = require('../models/BusLocation');
 const { authenticate, requireRole, phoneSuffix } = require('../middleware/auth');
+const { handleRouteError, rejectInvalid } = require('../utils/http');
 
 const router = express.Router();
 
@@ -16,11 +17,8 @@ router.put('/bus', [
   body('heading').optional({ nullable: true }).isFloat(),
   body('speed').optional({ nullable: true }).isFloat()
 ], async (req, res) => {
+  if (rejectInvalid(req, res)) return;
   try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ success: false, message: 'Validation failed', errors: errors.array() });
-    }
 
     const { latitude, longitude, heading, speed } = req.body;
     const location = await BusLocation.findOneAndUpdate(
@@ -31,8 +29,7 @@ router.put('/bus', [
 
     res.json({ success: true, message: 'Location updated', data: { location: location.toPublic() } });
   } catch (error) {
-    console.error('Error updating bus location:', error);
-    res.status(500).json({ success: false, message: 'Failed to update location' });
+    handleRouteError(res, error, 'Failed to update location');
   }
 });
 
@@ -42,8 +39,7 @@ router.post('/bus/stop', async (req, res) => {
     await BusLocation.updateOne({ ownerId: req.user._id }, { isSharing: false });
     res.json({ success: true, message: 'Stopped sharing location' });
   } catch (error) {
-    console.error('Error stopping location sharing:', error);
-    res.status(500).json({ success: false, message: 'Failed to stop sharing' });
+    handleRouteError(res, error, 'Failed to stop sharing');
   }
 });
 
@@ -57,8 +53,7 @@ router.get('/bus', async (req, res) => {
       data: { location: location ? location.toPublic() : null }
     });
   } catch (error) {
-    console.error('Error fetching bus location:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch location' });
+    handleRouteError(res, error, 'Failed to fetch location');
   }
 });
 
@@ -123,8 +118,7 @@ router.get('/homes', async (req, res) => {
       data: { homes, missing }
     });
   } catch (error) {
-    console.error('Error fetching home locations:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch home locations' });
+    handleRouteError(res, error, 'Failed to fetch home locations');
   }
 });
 

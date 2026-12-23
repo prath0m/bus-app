@@ -1,10 +1,11 @@
 const express = require('express');
-const { body, validationResult } = require('express-validator');
+const { body } = require('express-validator');
 const Student = require('../models/Student');
 const Payment = require('../models/Payment');
 const BusLocation = require('../models/BusLocation');
 const { authenticate, requireRole, phoneMatchQuery } = require('../middleware/auth');
 const { serializePayment } = require('./payments');
+const { sendError, handleRouteError, rejectInvalid } = require('../utils/http');
 
 const router = express.Router();
 
@@ -28,6 +29,34 @@ const serializeHome = (user) =>
       }
     : null;
 
+const monthIndex = (year, month) => year * 12 + (month - 1);
+
+// The first bill on or after the current month: an existing ledger row (e.g.
+// a future month of a custom term), or else the next month on the student's
+// regular schedule. Lets a parent of a Quarterly student see "next due in
+// July" on months they aren't billed.
+const findNextPayment = (student, payments, year, month) => {
+  const nowIndex = monthIndex(year, month);
+  const upcomingRow = payments
+    .filter((p) => monthIndex(p.year, p.month) > nowIndex && p.amountPaid < p.amountDue)
+    .sort((a, b) => monthIndex(a.year, a.month) - monthIndex(b.year, b.month))[0];
+  if (upcomingRow) {
+    return { year: upcomingRow.year, month: upcomingRow.month, amount: upcomingRow.amountDue - upcomingRow.amountPaid };
+  }
+
+  const step = Payment.PERIOD_STEP_MONTHS[student.paymentPeriod];
+  if (!step) return null;
+  const join = new Date(student.dateOfJoining);
+  const joinIndex = monthIndex(join.getFullYear(), join.getMonth() + 1);
+  const stepsAhead = Math.max(0, Math.floor((nowIndex - joinIndex) / step) + 1);
+  const nextIndex = joinIndex + stepsAhead * step;
+  return {
+    year: Math.floor(nextIndex / 12),
+    month: (nextIndex % 12) + 1,
+    amount: student.getPaymentAmount()
+  };
+};
+
 // GET children with their current-month fee status
 router.get('/children', async (req, res) => {
   try {
@@ -35,14 +64,16 @@ router.get('/children', async (req, res) => {
     const now = new Date();
     const year = now.getFullYear();
     const month = now.getMonth() + 1;
+    const nowIndex = monthIndex(year, month);
 
     const children = await Promise.all(students.map(async (student) => {
       await Payment.ensureMonthsForStudent(student, year, month);
-      const current = await Payment.findOne({ studentId: student._id, year, month });
       const allPayments = await Payment.find({ studentId: student._id });
-      const outstanding = allPayments.reduce(
-        (sum, p) => sum + Math.max(0, p.amountDue - p.amountPaid), 0
-      );
+      const current = allPayments.find((p) => p.year === year && p.month === month) || null;
+      // Only what's due by now: future months of a custom term aren't owed yet
+      const outstanding = allPayments
+        .filter((p) => monthIndex(p.year, p.month) <= nowIndex)
+        .reduce((sum, p) => sum + Math.max(0, p.amountDue - p.amountPaid), 0);
 
       return {
         id: student._id,
@@ -63,6 +94,7 @@ router.get('/children', async (req, res) => {
           mobileNumber: student.userId.mobileNumber
         } : null,
         currentPayment: current ? serializePayment(current) : null,
+        nextPayment: current ? null : findNextPayment(student, allPayments, year, month),
         outstanding
       };
     }));
@@ -73,8 +105,7 @@ router.get('/children', async (req, res) => {
       data: { children, homeLocation: serializeHome(req.user) }
     });
   } catch (error) {
-    console.error('Error fetching parent children:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch children' });
+    handleRouteError(res, error, 'Failed to fetch children');
   }
 });
 
@@ -83,11 +114,10 @@ router.get('/children/:studentId/payments', async (req, res) => {
   try {
     const student = await Student.findOne({
       _id: req.params.studentId,
-      contactNumber: phoneMatchQuery(req.user.mobileNumber)
+      contactNumber: phoneMatchQuery(req.user.mobileNumber),
+      isActive: true
     });
-    if (!student) {
-      return res.status(404).json({ success: false, message: 'Student not found' });
-    }
+    if (!student) return sendError(res, 404, 'Student not found');
 
     const payments = await Payment.find({ studentId: student._id }).sort({ year: -1, month: -1 });
     res.json({
@@ -96,8 +126,7 @@ router.get('/children/:studentId/payments', async (req, res) => {
       data: { count: payments.length, payments: payments.map((p) => serializePayment(p)) }
     });
   } catch (error) {
-    console.error('Error fetching child payments:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch payment history' });
+    handleRouteError(res, error, 'Failed to fetch payment history');
   }
 });
 
@@ -127,8 +156,7 @@ router.get('/bus-locations', async (req, res) => {
 
     res.json({ success: true, message: 'Bus locations fetched successfully', data: { buses } });
   } catch (error) {
-    console.error('Error fetching bus locations:', error);
-    res.status(500).json({ success: false, message: 'Failed to fetch bus location' });
+    handleRouteError(res, error, 'Failed to fetch bus location');
   }
 });
 
@@ -138,12 +166,8 @@ router.put('/home-location', [
   body('longitude').isFloat({ min: -180, max: 180 }).withMessage('Invalid longitude'),
   body('address').optional().isString().isLength({ max: 200 })
 ], async (req, res) => {
+  if (rejectInvalid(req, res)) return;
   try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ success: false, message: 'Validation failed', errors: errors.array() });
-    }
-
     const { latitude, longitude, address } = req.body;
     req.user.homeLocation = {
       latitude: Number(latitude),
@@ -159,8 +183,7 @@ router.put('/home-location', [
       data: { homeLocation: serializeHome(req.user) }
     });
   } catch (error) {
-    console.error('Error saving home location:', error);
-    res.status(500).json({ success: false, message: 'Failed to save home location' });
+    handleRouteError(res, error, 'Failed to save home location');
   }
 });
 

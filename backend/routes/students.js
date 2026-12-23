@@ -1,326 +1,201 @@
 const express = require('express');
+const { body } = require('express-validator');
 const Student = require('../models/Student');
 const School = require('../models/School');
-const User = require('../models/User');
+const Payment = require('../models/Payment');
+const { requireOwner, requireSelf } = require('../middleware/auth');
+const { sendError, handleRouteError, rejectInvalid } = require('../utils/http');
+const { serializeStudent } = require('../utils/serializers');
+const { normalizePhone } = require('../utils/phone');
+
 const router = express.Router();
 
-// Middleware to validate user existence
-const validateUser = async (req, res, next) => {
-  try {
-    const user = await User.findById(req.body.userId);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-    req.user = user;
-    next();
-  } catch (error) {
-    res.status(400).json({ error: 'Invalid user ID' });
-  }
+// Owners only, and only their own students. (These routes used to have no
+// authentication, so anyone could list every student's phone number.)
+router.use(requireOwner);
+
+const PAYMENT_MODES = ['Cash', 'Online'];
+const PAYMENT_PERIODS = ['Monthly', 'Quarterly', 'Half Yearly', 'Yearly', 'Custom'];
+const SCHOOL_FIELDS = 'schoolName schoolAddress timing shift';
+
+const studentFields = (optional) => {
+  const field = (name) => (optional ? body(name).optional() : body(name));
+  return [
+    field('name').isString().trim().notEmpty().withMessage('Student name is required')
+      .isLength({ max: 100 }).withMessage('Student name cannot exceed 100 characters'),
+    field('schoolId').isMongoId().withMessage('Please select a school'),
+    field('contactNumber').isString().customSanitizer(normalizePhone)
+      .matches(/^\+?[1-9]\d{9,14}$/).withMessage('Please enter a valid contact number'),
+    field('paymentMode').isIn(PAYMENT_MODES).withMessage('Payment mode must be Cash or Online'),
+    field('paymentPeriod').isIn(PAYMENT_PERIODS).withMessage('Please select a valid payment period'),
+    field('totalYearlyPayment').isFloat({ gt: 0 }).withMessage('Amount must be greater than 0').toFloat(),
+    body('dateOfJoining').optional({ values: 'falsy' }).isISO8601().withMessage('Date of joining must be a valid date (YYYY-MM-DD)')
+  ];
 };
 
+const findOwnStudent = (req) =>
+  Student.findOne({ _id: req.params.studentId, userId: req.user._id }).populate('schoolId', SCHOOL_FIELDS);
+
+const findOwnSchool = (req, schoolId) => School.findOne({ _id: schoolId, userId: req.user._id });
+
+const findDuplicateName = (req, { name, schoolId }, excludeId) =>
+  Student.findOne({
+    userId: req.user._id,
+    schoolId,
+    name,
+    isActive: true,
+    ...(excludeId ? { _id: { $ne: excludeId } } : {})
+  }).collation({ locale: 'en', strength: 2 });
+
 // Create a new student
-router.post('/create', validateUser, async (req, res) => {
+router.post('/create', studentFields(false), async (req, res) => {
+  if (rejectInvalid(req, res)) return;
   try {
-    const { 
-      name, 
-      dateOfJoining, 
-      schoolId, 
-      contactNumber, 
-      paymentMode, 
-      paymentPeriod, 
-      totalYearlyPayment, 
-      userId 
-    } = req.body;
+    const { name, dateOfJoining, schoolId, contactNumber, paymentMode, paymentPeriod, totalYearlyPayment } = req.body;
 
-    // Validate required fields
-    if (!name || !schoolId || !contactNumber || !paymentMode || !paymentPeriod || !totalYearlyPayment) {
-      return res.status(400).json({ 
-        error: 'All fields are required',
-        required: ['name', 'schoolId', 'contactNumber', 'paymentMode', 'paymentPeriod', 'totalYearlyPayment', 'userId']
-      });
+    if (!(await findOwnSchool(req, schoolId))) {
+      return sendError(res, 404, 'School not found');
+    }
+    if (await findDuplicateName(req, { name, schoolId })) {
+      return sendError(res, 409, 'A student with this name already exists in this school');
     }
 
-    // Validate school exists and belongs to user
-    const school = await School.findOne({ _id: schoolId, userId: userId });
-    if (!school) {
-      return res.status(404).json({ 
-        error: 'School not found or does not belong to this user' 
-      });
-    }
-
-    // Check if student with same name already exists in the same school
-    const existingStudent = await Student.findOne({ 
-      name: name.trim(),
-      schoolId: schoolId,
-      userId: userId,
-      isActive: true
-    });
-
-    if (existingStudent) {
-      return res.status(409).json({ 
-        error: 'A student with this name already exists in this school' 
-      });
-    }
-
-    // Create new student
-    const student = new Student({
-      name: name.trim(),
-      dateOfJoining: dateOfJoining || Date.now(),
+    const student = await Student.create({
+      name,
+      dateOfJoining: dateOfJoining ? new Date(dateOfJoining) : Date.now(),
       schoolId,
-      contactNumber: contactNumber.trim(),
-      paymentMode: paymentMode.trim(),
-      paymentPeriod: paymentPeriod.trim(),
-      totalYearlyPayment: Number(totalYearlyPayment),
-      userId
+      contactNumber,
+      paymentMode,
+      paymentPeriod,
+      totalYearlyPayment,
+      userId: req.user._id
     });
-
-    const savedStudent = await student.save();
-    
-    // Populate school data for response
-    await savedStudent.populate('schoolId', 'schoolName schoolAddress');
+    await student.populate('schoolId', SCHOOL_FIELDS);
 
     res.status(201).json({
       success: true,
       message: 'Student created successfully',
-      data: {
-        student: {
-          id: savedStudent._id,
-          name: savedStudent.name,
-          dateOfJoining: savedStudent.dateOfJoining,
-          formattedJoiningDate: savedStudent.getFormattedJoiningDate(),
-          school: savedStudent.schoolId,
-          contactNumber: savedStudent.contactNumber,
-          paymentMode: savedStudent.paymentMode,
-          paymentPeriod: savedStudent.paymentPeriod,
-          totalYearlyPayment: savedStudent.totalYearlyPayment,
-          paymentAmount: savedStudent.getPaymentAmount(),
-          isActive: savedStudent.isActive,
-          createdAt: savedStudent.createdAt
-        }
-      }
+      data: { student: serializeStudent(student) }
     });
-
   } catch (error) {
-    console.error('Error creating student:', error);
-    
-    if (error.name === 'ValidationError') {
-      return res.status(400).json({ 
-        error: 'Validation failed',
-        details: Object.values(error.errors).map(err => err.message)
-      });
-    }
-
-    if (error.name === 'CastError') {
-      return res.status(400).json({ 
-        error: 'Invalid ID format provided'
-      });
-    }
-
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to create student'
-    });
+    handleRouteError(res, error, 'Failed to create student');
   }
 });
 
-// Get all students for a specific user
-router.get('/user/:userId', async (req, res) => {
+const listOwnStudents = async (req, res) => {
   try {
-    const { userId } = req.params;
-
-    // Validate user exists
-    const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const students = await Student.findByUserId(userId);
-    
+    const students = await Student.find({ userId: req.user._id, isActive: true })
+      .populate('schoolId', SCHOOL_FIELDS)
+      .sort({ name: 1 });
     res.json({
       success: true,
       message: 'Students fetched successfully',
-      data: {
-        count: students.length,
-        students: students.map(student => ({
-          id: student._id,
-          name: student.name,
-          dateOfJoining: student.dateOfJoining,
-          formattedJoiningDate: student.getFormattedJoiningDate(),
-          school: student.schoolId,
-          contactNumber: student.contactNumber,
-          paymentMode: student.paymentMode,
-          paymentPeriod: student.paymentPeriod,
-          totalYearlyPayment: student.totalYearlyPayment,
-          paymentAmount: student.getPaymentAmount(),
-          isActive: student.isActive,
-          createdAt: student.createdAt,
-          updatedAt: student.updatedAt
-        }))
-      }
+      data: { count: students.length, students: students.map(serializeStudent) }
     });
-
   } catch (error) {
-    console.error('Error fetching students:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to fetch students'
+    handleRouteError(res, error, 'Failed to fetch students');
+  }
+};
+
+// All of the caller's active students
+router.get('/', listOwnStudents);
+router.get('/user/:userId', requireSelf(), listOwnStudents);
+
+// Check if the caller has any students
+router.get('/check/:userId', requireSelf(), async (req, res) => {
+  try {
+    const studentCount = await Student.countDocuments({ userId: req.user._id, isActive: true });
+    res.json({
+      success: true,
+      message: 'Student check completed successfully',
+      data: { hasStudents: studentCount > 0, studentCount }
     });
+  } catch (error) {
+    handleRouteError(res, error, 'Failed to check students');
   }
 });
 
-// Get students by school
+// Students of one of the caller's schools
 router.get('/school/:schoolId', async (req, res) => {
   try {
-    const { schoolId } = req.params;
-
-    const students = await Student.findBySchoolId(schoolId);
-    
+    if (!(await findOwnSchool(req, req.params.schoolId))) {
+      return sendError(res, 404, 'School not found');
+    }
+    const students = await Student.find({ schoolId: req.params.schoolId, userId: req.user._id, isActive: true })
+      .populate('schoolId', SCHOOL_FIELDS)
+      .sort({ name: 1 });
     res.json({
       success: true,
       message: 'Students fetched successfully',
-      data: {
-        count: students.length,
-        students: students.map(student => ({
-          id: student._id,
-          name: student.name,
-          dateOfJoining: student.dateOfJoining,
-          formattedJoiningDate: student.getFormattedJoiningDate(),
-          contactNumber: student.contactNumber,
-          paymentMode: student.paymentMode,
-          paymentPeriod: student.paymentPeriod,
-          totalYearlyPayment: student.totalYearlyPayment,
-          paymentAmount: student.getPaymentAmount(),
-          user: student.userId,
-          isActive: student.isActive,
-          createdAt: student.createdAt
-        }))
-      }
+      data: { count: students.length, students: students.map(serializeStudent) }
     });
-
   } catch (error) {
-    console.error('Error fetching students by school:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to fetch students'
-    });
+    handleRouteError(res, error, 'Failed to fetch students');
   }
 });
 
 // Get a specific student by ID
 router.get('/:studentId', async (req, res) => {
   try {
-    const { studentId } = req.params;
-
-    const student = await Student.findById(studentId)
-      .populate('schoolId', 'schoolName schoolAddress timing shift')
-      .populate('userId', 'firstName lastName email');
-    
-    if (!student) {
-      return res.status(404).json({ error: 'Student not found' });
-    }
-
-    res.json({
-      success: true,
-      message: 'Student fetched successfully',
-      data: {
-        student: {
-          id: student._id,
-          name: student.name,
-          dateOfJoining: student.dateOfJoining,
-          formattedJoiningDate: student.getFormattedJoiningDate(),
-          school: student.schoolId,
-          contactNumber: student.contactNumber,
-          paymentMode: student.paymentMode,
-          paymentPeriod: student.paymentPeriod,
-          totalYearlyPayment: student.totalYearlyPayment,
-          paymentAmount: student.getPaymentAmount(),
-          user: student.userId,
-          isActive: student.isActive,
-          createdAt: student.createdAt,
-          updatedAt: student.updatedAt
-        }
-      }
-    });
-
+    const student = await findOwnStudent(req);
+    if (!student) return sendError(res, 404, 'Student not found');
+    res.json({ success: true, message: 'Student fetched successfully', data: { student: serializeStudent(student) } });
   } catch (error) {
-    console.error('Error fetching student:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to fetch student'
-    });
+    handleRouteError(res, error, 'Failed to fetch student');
   }
 });
 
-// Update a student
-router.put('/:studentId', async (req, res) => {
+// Update a student. Changing the fee, period or join date regenerates the
+// not-yet-paid part of their schedule so new bills use the new terms.
+router.put('/:studentId', studentFields(true), async (req, res) => {
+  if (rejectInvalid(req, res)) return;
   try {
-    const { studentId } = req.params;
-    const { name, dateOfJoining, contactNumber, paymentMode, paymentPeriod, totalYearlyPayment } = req.body;
+    const student = await findOwnStudent(req);
+    if (!student) return sendError(res, 404, 'Student not found');
 
-    const student = await Student.findById(studentId);
-    
-    if (!student) {
-      return res.status(404).json({ error: 'Student not found' });
-    }
+    const { name, dateOfJoining, schoolId, contactNumber, paymentMode, paymentPeriod, totalYearlyPayment } = req.body;
 
-    // Update fields if provided
-    if (name) student.name = name.trim();
-    if (dateOfJoining) student.dateOfJoining = new Date(dateOfJoining);
-    if (contactNumber) student.contactNumber = contactNumber.trim();
-    if (paymentMode) student.paymentMode = paymentMode.trim();
-    if (paymentPeriod) student.paymentPeriod = paymentPeriod.trim();
-    if (totalYearlyPayment) student.totalYearlyPayment = Number(totalYearlyPayment);
-
-    const updatedStudent = await student.save();
-    await updatedStudent.populate('schoolId', 'schoolName schoolAddress');
-
-    res.json({
-      success: true,
-      message: 'Student updated successfully',
-      data: {
-        student: {
-          id: updatedStudent._id,
-          name: updatedStudent.name,
-          dateOfJoining: updatedStudent.dateOfJoining,
-          formattedJoiningDate: updatedStudent.getFormattedJoiningDate(),
-          school: updatedStudent.schoolId,
-          contactNumber: updatedStudent.contactNumber,
-          paymentMode: updatedStudent.paymentMode,
-          paymentPeriod: updatedStudent.paymentPeriod,
-          totalYearlyPayment: updatedStudent.totalYearlyPayment,
-          paymentAmount: updatedStudent.getPaymentAmount(),
-          updatedAt: updatedStudent.updatedAt
-        }
+    if (schoolId !== undefined && String(schoolId) !== String(student.schoolId?._id)) {
+      if (!(await findOwnSchool(req, schoolId))) {
+        return sendError(res, 404, 'School not found');
       }
-    });
-
-  } catch (error) {
-    console.error('Error updating student:', error);
-    
-    if (error.name === 'ValidationError') {
-      return res.status(400).json({ 
-        error: 'Validation failed',
-        details: Object.values(error.errors).map(err => err.message)
-      });
+      student.schoolId = schoolId;
     }
 
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to update student'
-    });
+    const scheduleBefore = [student.paymentPeriod, student.totalYearlyPayment, student.dateOfJoining?.getTime()].join('|');
+
+    if (name !== undefined) student.name = name;
+    if (dateOfJoining) student.dateOfJoining = new Date(dateOfJoining);
+    if (contactNumber !== undefined) student.contactNumber = contactNumber;
+    if (paymentMode !== undefined) student.paymentMode = paymentMode;
+    if (paymentPeriod !== undefined) student.paymentPeriod = paymentPeriod;
+    if (totalYearlyPayment !== undefined) student.totalYearlyPayment = totalYearlyPayment;
+
+    const targetSchoolId = student.schoolId?._id || student.schoolId;
+    if (await findDuplicateName(req, { name: student.name, schoolId: targetSchoolId }, student._id)) {
+      return sendError(res, 409, 'A student with this name already exists in this school');
+    }
+
+    await student.save();
+
+    const scheduleAfter = [student.paymentPeriod, student.totalYearlyPayment, student.dateOfJoining?.getTime()].join('|');
+    if (scheduleBefore !== scheduleAfter) {
+      await Payment.rebuildUnpaidSchedule(student);
+    }
+
+    await student.populate('schoolId', SCHOOL_FIELDS);
+    res.json({ success: true, message: 'Student updated successfully', data: { student: serializeStudent(student) } });
+  } catch (error) {
+    handleRouteError(res, error, 'Failed to update student');
   }
 });
 
-// Soft delete a student (set isActive to false)
+// Soft delete a student (set isActive to false). Their payment history is
+// kept; they just stop appearing on dashboards and stop being billed.
 router.delete('/:studentId', async (req, res) => {
   try {
-    const { studentId } = req.params;
-
-    const student = await Student.findById(studentId);
-    
-    if (!student) {
-      return res.status(404).json({ error: 'Student not found' });
-    }
+    const student = await findOwnStudent(req);
+    if (!student) return sendError(res, 404, 'Student not found');
 
     student.isActive = false;
     await student.save();
@@ -328,51 +203,10 @@ router.delete('/:studentId', async (req, res) => {
     res.json({
       success: true,
       message: 'Student deleted successfully',
-      data: {
-        deletedStudent: {
-          id: student._id,
-          name: student.name
-        }
-      }
+      data: { deletedStudent: { id: student._id, name: student.name } }
     });
-
   } catch (error) {
-    console.error('Error deleting student:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to delete student'
-    });
-  }
-});
-
-// Check if user has any students
-router.get('/check/:userId', async (req, res) => {
-  try {
-    const { userId } = req.params;
-
-    // Validate user exists
-    const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const studentCount = await Student.countDocuments({ userId, isActive: true });
-    
-    res.json({
-      success: true,
-      message: 'Student check completed successfully',
-      data: {
-        hasStudents: studentCount > 0,
-        studentCount
-      }
-    });
-
-  } catch (error) {
-    console.error('Error checking students:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to check students'
-    });
+    handleRouteError(res, error, 'Failed to delete student');
   }
 });
 

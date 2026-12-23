@@ -8,7 +8,6 @@ import {
   ActivityIndicator,
   ScrollView,
   TextInput,
-  Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import BottomNavigation, { TabName } from '../components/BottomNavigation';
@@ -20,8 +19,9 @@ import { AnimatedPressable } from '../components/ui/Animated';
 import { ThemeColors, radius, spacing } from '../utils/theme';
 import { useAppTheme, useThemedStyles } from '../context/ThemeContext';
 import { studentAPI, paymentAPI, Student, Payment } from '../services/api';
-import { getWhatsAppTemplate, DEFAULT_WHATSAPP_TEMPLATE } from '../utils/preferences';
-import { fillTemplate, sendWhatsAppReminder, buildReceiptMessage } from '../utils/whatsapp';
+import { usePaymentActions } from '../hooks/usePaymentActions';
+import { formatCurrency, formatDate } from '../utils/format';
+import { summarizeHistory } from '../utils/payments';
 
 interface HistoryScreenProps {
   onNavigateToMap?: () => void;
@@ -59,7 +59,6 @@ const HistoryScreen: React.FC<HistoryScreenProps> = ({
   const [history, setHistory] = useState<Payment[]>([]);
   const [loadingStudents, setLoadingStudents] = useState(true);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
   const [studentSearch, setStudentSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilterValue>('All');
 
@@ -106,57 +105,14 @@ const HistoryScreen: React.FC<HistoryScreenProps> = ({
   const filteredStudents = students.filter((s) => s.name.toLowerCase().includes(studentSearch.toLowerCase()));
   const filteredHistory = history.filter((p) => statusFilter === 'All' || p.status === statusFilter);
 
-  const handleMarkPaid = (payment: Payment) => {
-    Alert.alert(
-      'Mark as Paid',
-      `Mark ₹${payment.amountDue} as paid for ${payment.monthName} ${payment.year}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Mark Paid',
-          onPress: async () => {
-            try {
-              setBusyPaymentId(payment.id);
-              await paymentAPI.markPaid(payment.id);
-              if (selectedStudentId) await loadHistory(selectedStudentId);
-            } catch (error) {
-              console.error('Failed to mark payment as paid:', error);
-              Alert.alert('Error', 'Failed to mark payment as paid. Please try again.');
-            } finally {
-              setBusyPaymentId(null);
-            }
-          },
-        },
-      ]
-    );
-  };
+  const { rowActions, sheet } = usePaymentActions({
+    ownerName: `${user.firstName} ${user.lastName}`,
+    onChanged: async () => {
+      if (selectedStudentId) await loadHistory(selectedStudentId);
+    },
+  });
 
-  const handleRemind = async (payment: Payment) => {
-    if (!selectedStudent) return;
-    const template = await getWhatsAppTemplate().catch(() => DEFAULT_WHATSAPP_TEMPLATE);
-    const message = fillTemplate(template, {
-      name: selectedStudent.name,
-      amount: payment.amountDue - payment.amountPaid,
-      month: payment.monthName,
-      year: payment.year,
-      ownerName: `${user.firstName} ${user.lastName}`,
-    });
-    sendWhatsAppReminder(selectedStudent.contactNumber, message);
-  };
-
-  const handleSendReceipt = (payment: Payment) => {
-    if (!selectedStudent) return;
-    const message = buildReceiptMessage({
-      name: selectedStudent.name,
-      amount: payment.amountPaid,
-      month: payment.monthName,
-      year: payment.year,
-      paidDate: payment.paidDate,
-      paymentMode: payment.paymentMode,
-      ownerName: `${user.firstName} ${user.lastName}`,
-    });
-    sendWhatsAppReminder(selectedStudent.contactNumber, message);
-  };
+  const totals = summarizeHistory(history);
 
   const handleTabPress = (tab: TabName) => {
     switch (tab) {
@@ -217,6 +173,19 @@ const HistoryScreen: React.FC<HistoryScreenProps> = ({
 
           <View style={styles.statusFilterWrap}>
             <StatusFilterChips value={statusFilter} onChange={setStatusFilter} />
+            {selectedStudent && !loadingHistory && history.length > 0 && (
+              <View style={styles.totalsRow}>
+                <Text style={styles.totalsText}>
+                  Paid <Text style={styles.totalsValue}>{formatCurrency(totals.totalPaid)}</Text>
+                </Text>
+                <Text style={styles.totalsText}>
+                  Outstanding{' '}
+                  <Text style={[styles.totalsValue, totals.outstanding > 0 && { color: colors.danger }]}>
+                    {formatCurrency(totals.outstanding)}
+                  </Text>
+                </Text>
+              </View>
+            )}
           </View>
 
           {loadingHistory ? (
@@ -231,12 +200,12 @@ const HistoryScreen: React.FC<HistoryScreenProps> = ({
               renderItem={({ item, index }) => (
                 <PaymentRow
                   title={`${item.monthName} ${item.year}`}
-                  subtitle={item.status === 'Paid' && item.paidDate ? `Paid on ${new Date(item.paidDate).toLocaleDateString()}` : `Due ${new Date(item.dueDate).toLocaleDateString()}`}
+                  subtitle={item.status === 'Paid' && item.paidDate
+                    ? `Paid ${formatDate(item.paidDate)}${item.paymentMode ? ` · ${item.paymentMode}` : ''}`
+                    : `Due ${formatDate(item.dueDate)}`}
                   amount={item.amountDue}
                   status={item.status}
-                  onMarkPaid={item.status === 'Paid' || busyPaymentId === item.id ? undefined : () => handleMarkPaid(item)}
-                  onRemind={item.status === 'Paid' ? undefined : () => handleRemind(item)}
-                  onSendReceipt={item.status === 'Paid' ? () => handleSendReceipt(item) : undefined}
+                  {...rowActions(item)}
                   delay={Math.min(index, 6) * 40}
                 />
               )}
@@ -246,6 +215,7 @@ const HistoryScreen: React.FC<HistoryScreenProps> = ({
         </>
       )}
 
+      {sheet}
       <BottomNavigation activeTab={activeTab} onTabPress={handleTabPress} />
     </View>
   );
@@ -279,6 +249,21 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   },
   statusFilterWrap: {
     paddingHorizontal: spacing(5),
+  },
+  totalsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: -spacing(1),
+    marginBottom: spacing(3),
+  },
+  totalsText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.textSecondary,
+  },
+  totalsValue: {
+    fontWeight: '800',
+    color: colors.textPrimary,
   },
   chipsScroll: {
     flexGrow: 0,

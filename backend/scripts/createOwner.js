@@ -10,6 +10,8 @@ const mongoose = require('mongoose');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const User = require('../models/User');
+const { canonicalEmail, emailLookupVariants } = require('../utils/email');
+const { normalizePhone } = require('../utils/phone');
 
 const args = process.argv.slice(2).reduce((acc, arg, i, all) => {
   if (arg.startsWith('--')) acc[arg.slice(2)] = all[i + 1];
@@ -23,7 +25,7 @@ async function main() {
   const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/school-bus-tracker';
   await mongoose.connect(MONGODB_URI);
 
-  const existing = args.email && await User.findOne({ email: args.email.toLowerCase() });
+  const existing = args.email && await User.findOne({ email: { $in: emailLookupVariants(args.email) } });
   if (existing) {
     existing.role = 'owner';
     await existing.save();
@@ -40,8 +42,8 @@ async function main() {
   const user = await User.create({
     firstName: args.first,
     lastName: args.last,
-    email: args.email.toLowerCase(),
-    mobileNumber: args.mobile,
+    email: canonicalEmail(args.email),
+    mobileNumber: normalizePhone(args.mobile),
     password: args.password,
     role: 'owner'
   });

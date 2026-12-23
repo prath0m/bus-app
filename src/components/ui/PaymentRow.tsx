@@ -5,6 +5,7 @@ import { useThemedStyles } from '../../context/ThemeContext';
 import { PaymentStatus } from '../../services/api';
 import StatusPill from './StatusPill';
 import { AnimatedPressable, FadeInView } from './Animated';
+import { formatCurrency } from '../../utils/format';
 
 interface PaymentRowProps {
   title: string;
@@ -16,6 +17,10 @@ interface PaymentRowProps {
   onMarkPaid?: () => void;
   onRemind?: () => void;
   onSendReceipt?: () => void;
+  /** Undo a payment recorded by mistake (shown when something has been paid) */
+  onUndo?: () => void;
+  /** e.g. "₹400 of ₹1,000 paid" for part payments */
+  progressLabel?: string;
   delay?: number;
 }
 
@@ -29,10 +34,12 @@ const PaymentRow: React.FC<PaymentRowProps> = ({
   onMarkPaid,
   onRemind,
   onSendReceipt,
+  onUndo,
+  progressLabel,
   delay = 0,
 }) => {
   const styles = useThemedStyles(createStyles);
-  const showActions = status !== 'Paid' ? Boolean(onMarkPaid || onRemind) : Boolean(onSendReceipt);
+  const showActions = status !== 'Paid' ? Boolean(onMarkPaid || onRemind || onUndo) : Boolean(onSendReceipt || onUndo);
 
   const content = (
     <View style={styles.container}>
@@ -45,15 +52,21 @@ const PaymentRow: React.FC<PaymentRowProps> = ({
         <View style={styles.info}>
           <Text style={styles.title} numberOfLines={1}>{title}</Text>
           {subtitle ? <Text style={styles.subtitle} numberOfLines={1}>{subtitle}</Text> : null}
+          {progressLabel ? <Text style={styles.progress} numberOfLines={1}>{progressLabel}</Text> : null}
         </View>
         <View style={styles.amountWrap}>
-          <Text style={styles.amount}>₹{amount}</Text>
+          <Text style={styles.amount}>{formatCurrency(amount)}</Text>
           <StatusPill status={status} size="sm" />
         </View>
       </View>
 
       {showActions ? (
         <View style={styles.actionsRow}>
+          {onUndo ? (
+            <AnimatedPressable onPress={onUndo} style={[styles.actionButton, styles.actionButtonQuiet]}>
+              <Text style={[styles.actionText, styles.actionTextQuiet]}>↩ Undo</Text>
+            </AnimatedPressable>
+          ) : null}
           {status === 'Paid' ? (
             onSendReceipt ? (
               <AnimatedPressable onPress={onSendReceipt} style={styles.actionButton}>
@@ -69,7 +82,7 @@ const PaymentRow: React.FC<PaymentRowProps> = ({
               ) : null}
               {onMarkPaid ? (
                 <AnimatedPressable onPress={onMarkPaid} style={[styles.actionButton, styles.actionButtonPrimary]}>
-                  <Text style={[styles.actionText, styles.actionTextPrimary]}>Mark Paid</Text>
+                  <Text style={[styles.actionText, styles.actionTextPrimary]}>{progressLabel ? 'Add Payment' : 'Mark Paid'}</Text>
                 </AnimatedPressable>
               ) : null}
             </>
@@ -132,6 +145,12 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     color: colors.textSecondary,
     marginTop: 2,
   },
+  progress: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.warning,
+    marginTop: 2,
+  },
   amountWrap: {
     alignItems: 'flex-end',
   },
@@ -152,6 +171,13 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     paddingVertical: spacing(1.5),
     borderRadius: radius.pill,
     backgroundColor: colors.surfaceAlt,
+  },
+  actionButtonQuiet: {
+    backgroundColor: 'transparent',
+    marginRight: 'auto',
+  },
+  actionTextQuiet: {
+    color: colors.textSecondary,
   },
   actionButtonPrimary: {
     backgroundColor: colors.primary,

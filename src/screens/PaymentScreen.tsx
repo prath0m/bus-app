@@ -18,14 +18,15 @@ import PaymentRow from '../components/ui/PaymentRow';
 import EmptyState from '../components/ui/EmptyState';
 import AcademicMonthPicker from '../components/ui/AcademicMonthPicker';
 import StatusFilterChips, { StatusFilterValue } from '../components/ui/StatusFilterChips';
-import { FadeInView } from '../components/ui/Animated';
+import { AnimatedPressable, FadeInView } from '../components/ui/Animated';
 import { ThemeColors, radius, spacing } from '../utils/theme';
 import { useAppTheme, useThemedStyles } from '../context/ThemeContext';
 import { paymentAPI, Payment, PaymentDashboard } from '../services/api';
-import { getWhatsAppTemplate, DEFAULT_WHATSAPP_TEMPLATE } from '../utils/preferences';
-import { fillTemplate, sendWhatsAppReminder, buildReceiptMessage } from '../utils/whatsapp';
 import { notifyOverdueSummaryOncePerDay } from '../utils/notifications';
 import { getAcademicStartYear } from '../utils/academicYear';
+import { usePaymentActions } from '../hooks/usePaymentActions';
+import { formatCurrency, getInitials } from '../utils/format';
+import { remainingDue, shareMonthReport } from '../utils/payments';
 
 interface PaymentScreenProps {
   onNavigateToMap?: () => void;
@@ -44,8 +45,6 @@ interface PaymentScreenProps {
   onNavigateToProfile?: () => void;
   onNavigateToHistory?: () => void;
 }
-
-const getInitials = (name: string) => name.split(' ').map((n) => n.charAt(0)).join('').slice(0, 2).toUpperCase();
 
 const PaymentScreen: React.FC<PaymentScreenProps> = ({
   onNavigateToMap,
@@ -69,7 +68,7 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
   const [refreshing, setRefreshing] = useState(false);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilterValue>('All');
-  const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -84,6 +83,7 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
       if (showSpinner) setLoading(true);
       const data = await paymentAPI.getDashboard(user.id, year, month);
       setDashboard(data);
+      setLoadError(null);
 
       const isCurrentMonth = year === today.getFullYear() && month === today.getMonth() + 1;
       if (isCurrentMonth) {
@@ -91,6 +91,7 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
       }
     } catch (error) {
       console.error('Failed to load payment dashboard:', error);
+      setLoadError(error instanceof Error ? error.message : 'Could not load payments');
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -112,56 +113,21 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
     setMonth(4);
   };
 
-  const handleMarkPaid = (payment: Payment) => {
-    Alert.alert(
-      'Mark as Paid',
-      `Mark ₹${payment.amountDue} from ${payment.student?.name} as paid for ${payment.monthName} ${payment.year}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Mark Paid',
-          onPress: async () => {
-            try {
-              setBusyPaymentId(payment.id);
-              await paymentAPI.markPaid(payment.id);
-              await loadDashboard(false);
-            } catch (error) {
-              console.error('Failed to mark payment as paid:', error);
-              Alert.alert('Error', 'Failed to mark payment as paid. Please try again.');
-            } finally {
-              setBusyPaymentId(null);
-            }
-          },
-        },
-      ]
-    );
-  };
+  const { rowActions, sheet } = usePaymentActions({
+    ownerName: `${user.firstName} ${user.lastName}`,
+    onChanged: () => loadDashboard(false),
+  });
 
-  const handleRemind = async (payment: Payment) => {
-    if (!payment.student) return;
-    const template = await getWhatsAppTemplate().catch(() => DEFAULT_WHATSAPP_TEMPLATE);
-    const message = fillTemplate(template, {
-      name: payment.student.name,
-      amount: payment.amountDue - payment.amountPaid,
-      month: payment.monthName,
-      year: payment.year,
-      ownerName: `${user.firstName} ${user.lastName}`,
-    });
-    sendWhatsAppReminder(payment.student.contactNumber, message);
-  };
-
-  const handleSendReceipt = (payment: Payment) => {
-    if (!payment.student) return;
-    const message = buildReceiptMessage({
-      name: payment.student.name,
-      amount: payment.amountPaid,
-      month: payment.monthName,
-      year: payment.year,
-      paidDate: payment.paidDate,
-      paymentMode: payment.paymentMode,
-      ownerName: `${user.firstName} ${user.lastName}`,
-    });
-    sendWhatsAppReminder(payment.student.contactNumber, message);
+  const handleExport = async () => {
+    if (!dashboard || dashboard.students.length === 0) {
+      Alert.alert('Nothing to export', 'There are no bills for this month yet.');
+      return;
+    }
+    try {
+      await shareMonthReport(dashboard);
+    } catch (error) {
+      Alert.alert('Export failed', error instanceof Error ? error.message : 'Please try again.');
+    }
   };
 
   const handleTabPress = (tab: TabName) => {
@@ -176,8 +142,12 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
     }
   };
 
+  const query = search.trim().toLowerCase();
   const filteredStudents = (dashboard?.students ?? [])
-    .filter((p) => p.student?.name.toLowerCase().includes(search.toLowerCase()))
+    .filter((p) => !query
+      || p.student?.name.toLowerCase().includes(query)
+      || p.student?.school?.schoolName.toLowerCase().includes(query)
+      || p.student?.contactNumber.includes(query))
     .filter((p) => statusFilter === 'All' || p.status === statusFilter);
 
   return (
@@ -214,7 +184,7 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
               <View style={styles.statsRow}>
                 <SummaryStat
                   label="Collected"
-                  value={`₹${dashboard?.totalCollected ?? 0}`}
+                  value={formatCurrency(dashboard?.totalCollected)}
                   icon="checkmark-circle"
                   tint={colors.success}
                   tintSoft={colors.successSoft}
@@ -222,7 +192,7 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
                 />
                 <SummaryStat
                   label="Pending"
-                  value={`₹${dashboard?.totalPending ?? 0}`}
+                  value={formatCurrency(dashboard?.totalPending)}
                   icon="time"
                   tint={colors.warning}
                   tintSoft={colors.warningSoft}
@@ -242,19 +212,35 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
                 <Ionicons name="search" size={18} color={colors.textTertiary} style={{ marginRight: spacing(2) }} />
                 <TextInput
                   style={styles.searchInput}
-                  placeholder="Search students"
+                  placeholder="Search name, school or number"
                   placeholderTextColor={colors.textTertiary}
                   value={search}
                   onChangeText={setSearch}
+                  autoCorrect={false}
                 />
+                {search ? (
+                  <AnimatedPressable onPress={() => setSearch('')} hitSlop={8}>
+                    <Ionicons name="close-circle" size={18} color={colors.textTertiary} />
+                  </AnimatedPressable>
+                ) : null}
               </FadeInView>
 
               <FadeInView delay={190}>
                 <StatusFilterChips value={statusFilter} onChange={setStatusFilter} />
               </FadeInView>
 
+              {loadError && (
+                <Text style={styles.errorText}>{loadError}</Text>
+              )}
+
               {filteredStudents.length > 0 && (
-                <Text style={styles.listTitle}>Students · {filteredStudents.length}</Text>
+                <View style={styles.listTitleRow}>
+                  <Text style={styles.listTitle}>Students · {filteredStudents.length}</Text>
+                  <AnimatedPressable style={styles.exportButton} onPress={handleExport}>
+                    <Ionicons name="share-outline" size={14} color={colors.textPrimary} />
+                    <Text style={styles.exportText}>Export</Text>
+                  </AnimatedPressable>
+                </View>
               )}
             </>
           }
@@ -262,25 +248,28 @@ const PaymentScreen: React.FC<PaymentScreenProps> = ({
             <PaymentRow
               title={item.student?.name ?? 'Student'}
               subtitle={item.student?.school?.schoolName}
-              amount={item.amountDue - item.amountPaid > 0 ? item.amountDue - item.amountPaid : item.amountDue}
+              amount={item.status === 'Paid' ? item.amountPaid : remainingDue(item)}
               status={item.status}
               avatarLabel={item.student ? getInitials(item.student.name) : undefined}
-              onMarkPaid={busyPaymentId === item.id ? undefined : () => handleMarkPaid(item)}
-              onRemind={() => handleRemind(item)}
-              onSendReceipt={item.status === 'Paid' ? () => handleSendReceipt(item) : undefined}
+              {...rowActions(item)}
               delay={Math.min(index, 6) * 40}
             />
           )}
           ListEmptyComponent={
             <EmptyState
               icon="card-outline"
-              title="No students to show"
-              subtitle="Add students from the Create tab to start tracking payments"
+              title={query || statusFilter !== 'All' ? 'No matches' : 'No bills this month'}
+              subtitle={
+                query || statusFilter !== 'All'
+                  ? 'Try a different search or filter'
+                  : 'Students billed this month show up here. Quarterly and yearly students only appear in their billing months.'
+              }
             />
           }
         />
       )}
 
+      {sheet}
       <BottomNavigation activeTab={activeTab} onTabPress={handleTabPress} />
     </View>
   );
@@ -320,13 +309,38 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     color: colors.textPrimary,
     padding: 0,
   },
+  listTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: spacing(2),
+  },
   listTitle: {
     fontSize: 13,
     fontWeight: '700',
     color: colors.textSecondary,
-    marginBottom: spacing(2),
     textTransform: 'uppercase',
     letterSpacing: 0.5,
+  },
+  exportButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing(1),
+    paddingHorizontal: spacing(3),
+    paddingVertical: spacing(1.5),
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
+  },
+  exportText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  errorText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.danger,
+    marginBottom: spacing(3),
   },
 });
 

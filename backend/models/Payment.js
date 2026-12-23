@@ -76,26 +76,42 @@ paymentSchema.set('toJSON', {
   }
 });
 
-// Ensures a monthly ledger row exists for every month from the student's
+// How many months apart a student's bills are, by payment period. "Custom"
+// students have no automatic schedule: their rows come only from explicit
+// payment terms (POST /payments/create-term).
+const PERIOD_STEP_MONTHS = {
+  Monthly: 1,
+  Quarterly: 3,
+  'Half Yearly': 6,
+  Yearly: 12
+};
+
+const monthIndex = (year, month) => year * 12 + (month - 1);
+const fromMonthIndex = (index) => ({ year: Math.floor(index / 12), month: (index % 12) + 1 });
+
+// The months a student is billed in, from their join month through the
+// target month (inclusive). A Quarterly student who joined in April is billed
+// in April, July, October and January, one quarter's fee each time. (This used
+// to create a row *every* month with the quarterly amount, billing 3x too much;
+// Yearly students were billed their full yearly fee every month.)
+const billingMonthsForStudent = (student, targetYear, targetMonth) => {
+  const step = PERIOD_STEP_MONTHS[student.paymentPeriod];
+  if (!step) return [];
+
+  const joinDate = new Date(student.dateOfJoining);
+  const first = monthIndex(joinDate.getFullYear(), joinDate.getMonth() + 1);
+  const last = monthIndex(targetYear, targetMonth);
+  const months = [];
+  for (let i = first; i <= last; i += step) months.push(fromMonthIndex(i));
+  return months;
+};
+
+// Ensures a ledger row exists for every billing month from the student's
 // join date through the target year/month (inclusive). Lazily backfills
 // history instead of requiring a cron job.
 paymentSchema.statics.ensureMonthsForStudent = async function (student, targetYear, targetMonth) {
   const Payment = this;
-
-  const joinDate = new Date(student.dateOfJoining);
-  let year = joinDate.getFullYear();
-  let month = joinDate.getMonth() + 1;
-
-  const monthsToEnsure = [];
-  while (year < targetYear || (year === targetYear && month <= targetMonth)) {
-    monthsToEnsure.push({ year, month });
-    month += 1;
-    if (month > 12) {
-      month = 1;
-      year += 1;
-    }
-  }
-
+  const monthsToEnsure = billingMonthsForStudent(student, targetYear, targetMonth);
   if (monthsToEnsure.length === 0) return;
 
   const existing = await Payment.find({
@@ -122,13 +138,42 @@ paymentSchema.statics.ensureMonthsForStudent = async function (student, targetYe
       await Payment.insertMany(toCreate, { ordered: false });
     } catch (error) {
       // Ignore duplicate-key races (unique index already guards correctness)
-      if (!error.message || !error.message.includes('E11000')) {
+      if (error.code !== 11000 && !(error.message || '').includes('E11000')) {
         throw error;
       }
     }
   }
 };
 
+// After a student's fee, period or join date is edited, regenerate the
+// schedule from this month on. Only rows with nothing paid are touched, so
+// recorded payments are never lost. Rows before the (new) join date that
+// were never paid are dropped too.
+paymentSchema.statics.rebuildUnpaidSchedule = async function (student, now = new Date()) {
+  const Payment = this;
+  if (!PERIOD_STEP_MONTHS[student.paymentPeriod]) return;
+
+  const year = now.getFullYear();
+  const month = now.getMonth() + 1;
+  const joinDate = new Date(student.dateOfJoining);
+  const joinYear = joinDate.getFullYear();
+  const joinMonth = joinDate.getMonth() + 1;
+
+  await Payment.deleteMany({
+    studentId: student._id,
+    amountPaid: { $lte: 0 },
+    $or: [
+      { year: { $gt: year } },
+      { year, month: { $gte: month } },
+      { year: { $lt: joinYear } },
+      { year: joinYear, month: { $lt: joinMonth } }
+    ]
+  });
+  await Payment.ensureMonthsForStudent(student, year, month);
+};
+
+paymentSchema.statics.PERIOD_STEP_MONTHS = PERIOD_STEP_MONTHS;
+paymentSchema.statics.billingMonthsForStudent = billingMonthsForStudent;
 paymentSchema.statics.DUE_DAY_OF_MONTH = DUE_DAY_OF_MONTH;
 
 const Payment = mongoose.model('Payment', paymentSchema);

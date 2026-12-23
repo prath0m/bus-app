@@ -22,6 +22,11 @@ export interface ThemeColors {
   border: string;
   white: string;
   black: string;
+  // Data-viz: a validated blue for chart fills (the monochrome primary has no
+  // hue, and status greens/reds are reserved for paid/overdue), plus a
+  // same-hue track for "the whole" in meter-style charts
+  chartFill: string;
+  chartTrack: string;
 }
 
 export const lightColors: ThemeColors = {
@@ -43,6 +48,8 @@ export const lightColors: ThemeColors = {
   border: '#EDEEF2',
   white: '#FFFFFF',
   black: '#000000',
+  chartFill: '#257DE0',
+  chartTrack: '#CCE3FD',
 };
 
 export const darkColors: ThemeColors = {
@@ -64,6 +71,8 @@ export const darkColors: ThemeColors = {
   border: '#2A2B31',
   white: '#FFFFFF',
   black: '#000000',
+  chartFill: '#338CED',
+  chartTrack: 'rgba(51,140,237,0.24)',
 };
 
 export const radius = {

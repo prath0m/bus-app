@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Animated, Pressable, ViewStyle, StyleProp, GestureResponderEvent, Insets } from 'react-native';
+import { Animated, Pressable, ViewStyle, StyleProp, GestureResponderEvent, Insets, AccessibilityRole } from 'react-native';
 
 interface FadeInViewProps {
   children: React.ReactNode;
@@ -35,6 +35,9 @@ interface AnimatedPressableProps {
   disabled?: boolean;
   scaleTo?: number;
   hitSlop?: number | Insets;
+  onLongPress?: (event: GestureResponderEvent) => void;
+  accessibilityLabel?: string;
+  accessibilityRole?: AccessibilityRole;
 }
 
 // A single animated node (rather than Pressable wrapping an inner Animated.View)
@@ -49,6 +52,9 @@ export const AnimatedPressable: React.FC<AnimatedPressableProps> = ({
   disabled,
   scaleTo = 0.96,
   hitSlop,
+  onLongPress,
+  accessibilityLabel,
+  accessibilityRole = 'button',
 }) => {
   const scale = useRef(new Animated.Value(1)).current;
 
@@ -59,8 +65,12 @@ export const AnimatedPressable: React.FC<AnimatedPressableProps> = ({
   return (
     <AnimatedPressableBase
       onPress={onPress}
+      onLongPress={onLongPress}
       disabled={disabled}
       hitSlop={hitSlop}
+      accessibilityLabel={accessibilityLabel}
+      accessibilityRole={accessibilityRole}
+      accessibilityState={{ disabled: Boolean(disabled) }}
       onPressIn={() => animateTo(scaleTo)}
       onPressOut={() => animateTo(1)}
       style={[style, { transform: [{ scale }] }]}
