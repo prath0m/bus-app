@@ -4,23 +4,38 @@ import {
   Text,
   StyleSheet,
   ScrollView,
-  Dimensions,
-  BackHandler,
-  Alert,
   ActivityIndicator,
+  RefreshControl,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { authAPI, paymentAPI, PaymentDashboard, Payment } from '../services/api';
+import { paymentAPI, PaymentDashboard, Payment, TrendMonth } from '../services/api';
 import BottomNavigation, { TabName } from '../components/BottomNavigation';
 import { AnimatedPressable, FadeInView } from '../components/ui/Animated';
 import ProgressRing from '../components/ui/ProgressRing';
 import PaymentRow from '../components/ui/PaymentRow';
+import CollectionTrendCard from '../components/CollectionTrendCard';
 import { ThemeColors, radius, spacing, shadow } from '../utils/theme';
 import { useAppTheme, useThemedStyles } from '../context/ThemeContext';
-import { getWhatsAppTemplate, DEFAULT_WHATSAPP_TEMPLATE } from '../utils/preferences';
-import { fillTemplate, sendWhatsAppReminder, buildReceiptMessage } from '../utils/whatsapp';
+import { usePaymentActions } from '../hooks/usePaymentActions';
+import { formatCurrency, getInitials } from '../utils/format';
+import { remainingDue } from '../utils/payments';
 
-const { height } = Dimensions.get('window');
+// Holidays that fall on the same date every year. (Holi, Diwali, Dussehra
+// etc. move each year, so the old hardcoded dates were wrong most years.)
+const FIXED_HOLIDAYS: Record<number, number[]> = {
+  0: [26], // Republic Day
+  3: [14], // Ambedkar Jayanti
+  7: [15], // Independence Day
+  9: [2], // Gandhi Jayanti
+  11: [25], // Christmas
+};
+
+const greetingFor = (date: Date) => {
+  const hour = date.getHours();
+  if (hour < 12) return 'Good morning';
+  if (hour < 17) return 'Good afternoon';
+  return 'Good evening';
+};
 
 interface HomeScreenProps {
   onNavigateToMap?: () => void;
@@ -40,8 +55,6 @@ interface HomeScreenProps {
   onNavigateToRoutes?: () => void;
   onNavigateToHistory?: () => void;
 }
-
-const getInitials = (name: string) => name.split(' ').map((n) => n.charAt(0)).join('').slice(0, 2).toUpperCase();
 
 const formatRelativeTime = (dateString: string): string => {
   const diffMs = Date.now() - new Date(dateString).getTime();
@@ -68,15 +81,8 @@ const HomeScreen = ({
   const activeTab: TabName = 'home';
   const { colors } = useAppTheme();
   const styles = useThemedStyles(createStyles);
-
-  useEffect(() => {
-    const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
-      onLogout();
-      return true;
-    });
-
-    return () => backHandler.remove();
-  }, []);
+  // No back handler here on purpose: Android's default (leave the app) is
+  // right on the home screen. It used to log the owner out instead.
 
   const today = new Date();
   const currentDate = today.getDate();
@@ -87,7 +93,9 @@ const HomeScreen = ({
   const [loadingSummary, setLoadingSummary] = useState(true);
   const [recentPayments, setRecentPayments] = useState<Payment[]>([]);
   const [loadingRecent, setLoadingRecent] = useState(true);
-  const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
+  const [trend, setTrend] = useState<TrendMonth[]>([]);
+  const [loadingTrend, setLoadingTrend] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
 
   const scrollViewRef = useRef<ScrollView>(null);
 
@@ -158,20 +166,34 @@ const HomeScreen = ({
     }
   }, [user.id]);
 
-  useEffect(() => {
-    loadSummary();
-    loadRecent();
-  }, [loadSummary, loadRecent]);
-
-  const handleLogout = async () => {
+  const loadTrend = useCallback(async () => {
     try {
-      await authAPI.logout();
-      onLogout();
+      setTrend(await paymentAPI.getTrend(user.id, 6));
     } catch (error) {
-      console.error('Logout error:', error);
-      onLogout();
+      console.error('Failed to load collection trend:', error);
+    } finally {
+      setLoadingTrend(false);
     }
+  }, [user.id]);
+
+  const reloadAll = useCallback(async () => {
+    await Promise.all([loadSummary(), loadRecent(), loadTrend()]);
+  }, [loadSummary, loadRecent, loadTrend]);
+
+  useEffect(() => {
+    reloadAll();
+  }, [reloadAll]);
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await reloadAll();
+    setRefreshing(false);
   };
+
+  const { rowActions, sendReceipt, sheet } = usePaymentActions({
+    ownerName: `${user.firstName} ${user.lastName}`,
+    onChanged: reloadAll,
+  });
 
   const handleTabPress = (tab: TabName) => {
     switch (tab) {
@@ -193,59 +215,6 @@ const HomeScreen = ({
       default:
         break;
     }
-  };
-
-  const handleMarkPaid = (payment: Payment) => {
-    Alert.alert(
-      'Mark as Paid',
-      `Mark ₹${payment.amountDue} from ${payment.student?.name} as paid for ${payment.monthName} ${payment.year}?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Mark Paid',
-          onPress: async () => {
-            try {
-              setBusyPaymentId(payment.id);
-              await paymentAPI.markPaid(payment.id);
-              await loadSummary();
-              await loadRecent();
-            } catch (error) {
-              console.error('Failed to mark payment as paid:', error);
-              Alert.alert('Error', 'Failed to mark payment as paid. Please try again.');
-            } finally {
-              setBusyPaymentId(null);
-            }
-          },
-        },
-      ]
-    );
-  };
-
-  const handleRemind = async (payment: Payment) => {
-    if (!payment.student) return;
-    const template = await getWhatsAppTemplate().catch(() => DEFAULT_WHATSAPP_TEMPLATE);
-    const message = fillTemplate(template, {
-      name: payment.student.name,
-      amount: payment.amountDue - payment.amountPaid,
-      month: payment.monthName,
-      year: payment.year,
-      ownerName: `${user.firstName} ${user.lastName}`,
-    });
-    sendWhatsAppReminder(payment.student.contactNumber, message);
-  };
-
-  const handleSendReceipt = (payment: Payment) => {
-    if (!payment.student) return;
-    const message = buildReceiptMessage({
-      name: payment.student.name,
-      amount: payment.amountPaid,
-      month: payment.monthName,
-      year: payment.year,
-      paidDate: payment.paidDate,
-      paymentMode: payment.paymentMode,
-      ownerName: `${user.firstName} ${user.lastName}`,
-    });
-    sendWhatsAppReminder(payment.student.contactNumber, message);
   };
 
   const urgentPayments = (summary?.students ?? [])
@@ -278,10 +247,12 @@ const HomeScreen = ({
         style={styles.content}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[colors.primary]} tintColor={colors.primary} />}
       >
         {/* Greeting Section */}
         <FadeInView style={styles.greetingSection}>
-          <Text style={styles.greeting}>Hello {user.firstName}!</Text>
+          <Text style={styles.greetingSmall}>{greetingFor(today)},</Text>
+          <Text style={styles.greeting}>{user.firstName}</Text>
         </FadeInView>
 
         {/* This Month Summary Card */}
@@ -292,7 +263,7 @@ const HomeScreen = ({
         >
           <FadeInView delay={60} style={{ width: '100%' }}>
             <View style={styles.summaryHeaderRow}>
-              <Text style={styles.summaryTitle}>This Month</Text>
+              <Text style={styles.summaryTitle}>{summary ? `${summary.monthName} ${summary.year}` : 'This Month'}</Text>
               <Ionicons name="chevron-forward" size={18} color={colors.onPrimary} />
             </View>
             {loadingSummary ? (
@@ -308,12 +279,12 @@ const HomeScreen = ({
                 />
                 <View style={styles.summaryStatsCol}>
                   <View style={styles.summaryStat}>
-                    <Text style={styles.summaryStatValue}>₹{summary?.totalCollected ?? 0}</Text>
+                    <Text style={styles.summaryStatValue} numberOfLines={1} adjustsFontSizeToFit>{formatCurrency(summary?.totalCollected)}</Text>
                     <Text style={styles.summaryStatLabel}>Collected</Text>
                   </View>
                   <View style={styles.summaryStat}>
-                    <Text style={styles.summaryStatValue}>{summary?.dueCount ?? 0}</Text>
-                    <Text style={styles.summaryStatLabel}>Due</Text>
+                    <Text style={styles.summaryStatValue} numberOfLines={1} adjustsFontSizeToFit>{formatCurrency(summary?.totalPending)}</Text>
+                    <Text style={styles.summaryStatLabel}>Pending</Text>
                   </View>
                   <View style={styles.summaryStat}>
                     <Text style={styles.summaryStatValue}>{summary?.overdueCount ?? 0}</Text>
@@ -333,11 +304,11 @@ const HomeScreen = ({
             </View>
             <Text style={styles.quickActionText}>Add Student</Text>
           </AnimatedPressable>
-          <AnimatedPressable style={styles.quickAction} onPress={onNavigateToPayment}>
+          <AnimatedPressable style={styles.quickAction} onPress={onNavigateToRoutes}>
             <View style={styles.quickActionIcon}>
-              <Ionicons name="card" size={20} color={colors.primary} />
+              <Ionicons name="people" size={20} color={colors.primary} />
             </View>
-            <Text style={styles.quickActionText}>Payments</Text>
+            <Text style={styles.quickActionText}>Students</Text>
           </AnimatedPressable>
           <AnimatedPressable style={styles.quickAction} onPress={onNavigateToHistory}>
             <View style={styles.quickActionIcon}>
@@ -366,11 +337,11 @@ const HomeScreen = ({
                   key={payment.id}
                   title={payment.student?.name ?? 'Student'}
                   subtitle={payment.student?.school?.schoolName}
-                  amount={payment.amountDue - payment.amountPaid > 0 ? payment.amountDue - payment.amountPaid : payment.amountDue}
+                  amount={remainingDue(payment)}
                   status={payment.status}
                   avatarLabel={payment.student ? getInitials(payment.student.name) : undefined}
-                  onMarkPaid={busyPaymentId === payment.id ? undefined : () => handleMarkPaid(payment)}
-                  onRemind={() => handleRemind(payment)}
+                  {...rowActions(payment)}
+                  onUndo={undefined}
                   delay={index * 40}
                 />
               ))
@@ -397,19 +368,21 @@ const HomeScreen = ({
                 </View>
                 <View style={styles.activityInfo}>
                   <Text style={styles.activityText}>
-                    <Text style={styles.activityName}>{payment.student?.name ?? 'Student'}</Text> paid ₹{payment.amountPaid}
+                    <Text style={styles.activityName}>{payment.student?.name ?? 'Student'}</Text> paid {formatCurrency(payment.amountPaid)}
                   </Text>
                   <Text style={styles.activityTime}>
                     {payment.paidDate ? formatRelativeTime(payment.paidDate) : ''} · {payment.monthName} {payment.year}
                   </Text>
                 </View>
-                <AnimatedPressable onPress={() => handleSendReceipt(payment)} style={styles.activityReceiptButton}>
+                <AnimatedPressable onPress={() => sendReceipt(payment)} style={styles.activityReceiptButton} hitSlop={8}>
                   <Ionicons name="receipt-outline" size={18} color={colors.success} />
                 </AnimatedPressable>
               </FadeInView>
             ))
           )}
         </View>
+
+        <CollectionTrendCard months={trend} loading={loadingTrend} />
 
         {/* Date Selector with Horizontal Scroll */}
         <FadeInView style={styles.calendarContainer} delay={160}>
@@ -438,19 +411,7 @@ const HomeScreen = ({
                 currentMonth === today.getMonth() &&
                 currentYear === today.getFullYear();
 
-              const getHolidays = (month: number) => {
-                const holidays: { [key: number]: number[] } = {
-                  0: [1, 26],
-                  2: [8],
-                  3: [14],
-                  7: [15],
-                  9: [2, 10, 25, 31],
-                  11: [25]
-                };
-                return holidays[month] || [];
-              };
-
-              const isHoliday = getHolidays(currentMonth).includes(date);
+              const isHoliday = (FIXED_HOLIDAYS[currentMonth] ?? []).includes(date);
               const isSelected = date === selectedDate;
               const isSunday = new Date(currentYear, currentMonth, date).getDay() === 0;
 
@@ -500,6 +461,8 @@ const HomeScreen = ({
           </ScrollView>
         </FadeInView>
       </ScrollView>
+
+      {sheet}
 
       {/* Bottom Navigation Bar */}
       <BottomNavigation
@@ -552,6 +515,12 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   },
   greetingSection: {
     marginBottom: spacing(5),
+  },
+  greetingSmall: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.textSecondary,
+    marginBottom: 2,
   },
   greeting: {
     fontSize: 26,

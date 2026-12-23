@@ -18,6 +18,8 @@ import { authAPI, SignupData } from '../services/api';
 import { ThemeColors, radius, spacing } from '../utils/theme';
 import { useAppTheme, useThemedStyles } from '../context/ThemeContext';
 import { AnimatedPressable, FadeInView } from '../components/ui/Animated';
+import { isValidEmail, MIN_PASSWORD_LENGTH } from '../utils/validation';
+import { isValidPhone, normalizePhone } from '../utils/phone';
 
 const { height } = Dimensions.get('window');
 
@@ -48,7 +50,7 @@ const SignUpScreen: React.FC<SignUpScreenProps> = ({ onNavigateToLogin, onSignUp
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   const handleSignUp = async () => {
-    if (!name || !lastName || !email || !mobileNumber || !password || !confirmPassword) {
+    if (!name.trim() || !lastName.trim() || !email.trim() || !mobileNumber.trim() || !password || !confirmPassword) {
       Alert.alert('Error', 'Please fill in all fields');
       return;
     }
@@ -58,20 +60,20 @@ const SignUpScreen: React.FC<SignUpScreenProps> = ({ onNavigateToLogin, onSignUp
       return;
     }
 
-    if (password.length < 6) {
-      Alert.alert('Error', 'Password must be at least 6 characters long');
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      Alert.alert('Error', `Password must be at least ${MIN_PASSWORD_LENGTH} characters long`);
       return;
     }
 
-    const emailRegex = /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/;
-    if (!emailRegex.test(email)) {
+    if (!isValidEmail(email.trim())) {
       Alert.alert('Error', 'Please enter a valid email address');
       return;
     }
 
-    const mobileRegex = /^[\+]?[1-9][\d]{0,15}$/;
-    if (!mobileRegex.test(mobileNumber)) {
-      Alert.alert('Error', 'Please enter a valid mobile number');
+    // Accounts are linked to children by this number, so it has to be a full
+    // one: the server matches it on the last 10 digits
+    if (!isValidPhone(mobileNumber)) {
+      Alert.alert('Error', 'Please enter the full mobile number the bus owner saved for your child, e.g. 98765 43210');
       return;
     }
 
@@ -82,7 +84,7 @@ const SignUpScreen: React.FC<SignUpScreenProps> = ({ onNavigateToLogin, onSignUp
         firstName: name.trim(),
         lastName: lastName.trim(),
         email: email.trim().toLowerCase(),
-        mobileNumber: mobileNumber.trim(),
+        mobileNumber: normalizePhone(mobileNumber),
         password,
         confirmPassword,
       };
@@ -100,7 +102,6 @@ const SignUpScreen: React.FC<SignUpScreenProps> = ({ onNavigateToLogin, onSignUp
       onSignUpSuccess(response.user);
     } catch (error) {
       setLoading(false);
-      console.error('Signup error:', error);
 
       let errorTitle = 'Registration Failed';
       let errorMessage = 'Registration failed. Please try again.';

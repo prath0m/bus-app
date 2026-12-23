@@ -1,293 +1,172 @@
 const express = require('express');
+const { body } = require('express-validator');
 const School = require('../models/School');
-const User = require('../models/User');
+const Student = require('../models/Student');
+const { requireOwner, requireSelf } = require('../middleware/auth');
+const { sendError, handleRouteError, rejectInvalid } = require('../utils/http');
+const { serializeSchool } = require('../utils/serializers');
+
 const router = express.Router();
 
-// Middleware to validate user existence
-const validateUser = async (req, res, next) => {
-  try {
-    const user = await User.findById(req.body.userId);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-    req.user = user;
-    next();
-  } catch (error) {
-    res.status(400).json({ error: 'Invalid user ID' });
-  }
+// Every school route is for bus owners only, and only ever touches the
+// caller's own schools. (These routes used to have no authentication at all.)
+router.use(requireOwner);
+
+const SHIFTS = ['Morning', 'Afternoon', 'Evening', 'Full Day'];
+
+const schoolFields = (optional) => {
+  const field = (name) => (optional ? body(name).optional() : body(name));
+  return [
+    field('schoolName').isString().trim().notEmpty().withMessage('School name is required')
+      .isLength({ max: 100 }).withMessage('School name cannot exceed 100 characters'),
+    field('schoolAddress').isString().trim().notEmpty().withMessage('School address is required')
+      .isLength({ max: 200 }).withMessage('School address cannot exceed 200 characters'),
+    field('timing').isString().trim().notEmpty().withMessage('School timing is required'),
+    field('shift').isIn(SHIFTS).withMessage(`Shift must be one of: ${SHIFTS.join(', ')}`)
+  ];
 };
 
+const findOwnSchool = (req) => School.findOne({ _id: req.params.schoolId, userId: req.user._id });
+
+const findDuplicate = (req, { schoolName, shift }, excludeId) =>
+  School.findOne({
+    userId: req.user._id,
+    schoolName,
+    shift,
+    ...(excludeId ? { _id: { $ne: excludeId } } : {})
+  }).collation({ locale: 'en', strength: 2 }); // case-insensitive name match
+
 // Create a new school
-router.post('/create', validateUser, async (req, res) => {
+router.post('/create', schoolFields(false), async (req, res) => {
+  if (rejectInvalid(req, res)) return;
   try {
-    const { schoolName, schoolAddress, timing, shift, userId } = req.body;
+    const { schoolName, schoolAddress, timing, shift } = req.body;
 
-    // Validate required fields
-    if (!schoolName || !schoolAddress || !timing || !shift) {
-      return res.status(400).json({ 
-        success: false,
-        message: 'All fields are required',
-        error: 'All fields are required',
-        required: ['schoolName', 'schoolAddress', 'timing', 'shift', 'userId']
-      });
+    if (await findDuplicate(req, { schoolName, shift })) {
+      return sendError(res, 409, `You already have a school "${schoolName}" with ${shift} shift`);
     }
 
-    // Check if user already has a school with the same name AND shift combination
-    const existingSchool = await School.findOne({ 
-      schoolName: schoolName.trim(),
-      shift: shift.trim(),
-      userId: userId 
+    const school = await School.create({
+      schoolName,
+      schoolAddress,
+      timing,
+      shift,
+      userId: req.user._id
     });
-
-    if (existingSchool) {
-      return res.status(409).json({ 
-        success: false,
-        message: `You already have a school "${schoolName}" with ${shift} shift`,
-        error: `You already have a school "${schoolName}" with ${shift} shift` 
-      });
-    }
-
-    // Create new school
-    const school = new School({
-      schoolName: schoolName.trim(),
-      schoolAddress: schoolAddress.trim(),
-      timing: timing.trim(),
-      shift: shift.trim(),
-      userId
-    });
-
-    const savedSchool = await school.save();
 
     res.status(201).json({
       success: true,
       message: 'School created successfully',
-      data: {
-        school: {
-          id: savedSchool._id,
-          schoolName: savedSchool.schoolName,
-          schoolAddress: savedSchool.schoolAddress,
-          timing: savedSchool.timing,
-          shift: savedSchool.shift,
-          formattedTiming: savedSchool.getFormattedTiming(),
-          createdAt: savedSchool.createdAt
-        }
-      }
+      data: { school: serializeSchool(school) }
     });
-
   } catch (error) {
-    console.error('Error creating school:', error);
-    
-    if (error.name === 'ValidationError') {
-      return res.status(400).json({ 
-        success: false,
-        message: 'Validation failed',
-        error: 'Validation failed',
-        details: Object.values(error.errors).map(err => err.message)
-      });
-    }
-
-    res.status(500).json({ 
-      success: false,
-      message: 'Failed to create school: ' + error.message,
-      error: error.message || 'Internal server error'
-    });
+    handleRouteError(res, error, 'Failed to create school');
   }
 });
 
-// Get all schools for a specific user
-router.get('/user/:userId', async (req, res) => {
+const listOwnSchools = async (req, res) => {
   try {
-    const { userId } = req.params;
+    const schools = await School.findByUserId(req.user._id);
+    const counts = await Student.aggregate([
+      { $match: { userId: req.user._id, isActive: true } },
+      { $group: { _id: '$schoolId', count: { $sum: 1 } } }
+    ]);
+    const countBySchool = new Map(counts.map((c) => [String(c._id), c.count]));
 
-    // Validate user exists
-    const user = await User.findById(userId);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const schools = await School.findByUserId(userId);
-    
     res.json({
       success: true,
       message: 'Schools fetched successfully',
       data: {
         count: schools.length,
-        schools: schools.map(school => ({
-          id: school._id,
-          schoolName: school.schoolName,
-          schoolAddress: school.schoolAddress,
-          timing: school.timing,
-          shift: school.shift,
-          formattedTiming: school.getFormattedTiming(),
-          createdAt: school.createdAt,
-          updatedAt: school.updatedAt
+        schools: schools.map((school) => ({
+          ...serializeSchool(school),
+          studentCount: countBySchool.get(String(school._id)) || 0
         }))
       }
     });
-
   } catch (error) {
-    console.error('Error fetching schools:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to fetch schools'
+    handleRouteError(res, error, 'Failed to fetch schools');
+  }
+};
+
+// All of the caller's schools
+router.get('/', listOwnSchools);
+router.get('/user/:userId', requireSelf(), listOwnSchools);
+
+// Check if the caller has any schools
+router.get('/check/:userId', requireSelf(), async (req, res) => {
+  try {
+    const schoolCount = await School.countDocuments({ userId: req.user._id });
+    res.json({
+      success: true,
+      message: 'School check completed successfully',
+      data: { hasSchools: schoolCount > 0, schoolCount }
     });
+  } catch (error) {
+    handleRouteError(res, error, 'Failed to check schools');
   }
 });
 
 // Get a specific school by ID
 router.get('/:schoolId', async (req, res) => {
   try {
-    const { schoolId } = req.params;
-
-    const school = await School.findById(schoolId).populate('userId', 'firstName lastName email');
-    
-    if (!school) {
-      return res.status(404).json({ error: 'School not found' });
-    }
-
-    res.json({
-      success: true,
-      message: 'School fetched successfully',
-      data: {
-        school: {
-          id: school._id,
-          schoolName: school.schoolName,
-          schoolAddress: school.schoolAddress,
-          timing: school.timing,
-          shift: school.shift,
-          formattedTiming: school.getFormattedTiming(),
-          user: school.userId,
-          createdAt: school.createdAt,
-          updatedAt: school.updatedAt
-        }
-      }
-    });
-
+    const school = await findOwnSchool(req);
+    if (!school) return sendError(res, 404, 'School not found');
+    res.json({ success: true, message: 'School fetched successfully', data: { school: serializeSchool(school) } });
   } catch (error) {
-    console.error('Error fetching school:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to fetch school'
-    });
+    handleRouteError(res, error, 'Failed to fetch school');
   }
 });
 
 // Update a school
-router.put('/:schoolId', async (req, res) => {
+router.put('/:schoolId', schoolFields(true), async (req, res) => {
+  if (rejectInvalid(req, res)) return;
   try {
-    const { schoolId } = req.params;
+    const school = await findOwnSchool(req);
+    if (!school) return sendError(res, 404, 'School not found');
+
     const { schoolName, schoolAddress, timing, shift } = req.body;
+    if (schoolName !== undefined) school.schoolName = schoolName;
+    if (schoolAddress !== undefined) school.schoolAddress = schoolAddress;
+    if (timing !== undefined) school.timing = timing;
+    if (shift !== undefined) school.shift = shift;
 
-    const school = await School.findById(schoolId);
-    
-    if (!school) {
-      return res.status(404).json({ error: 'School not found' });
+    if (await findDuplicate(req, school, school._id)) {
+      return sendError(res, 409, `You already have a school "${school.schoolName}" with ${school.shift} shift`);
     }
 
-    // Update fields if provided
-    if (schoolName) school.schoolName = schoolName.trim();
-    if (schoolAddress) school.schoolAddress = schoolAddress.trim();
-    if (timing) school.timing = timing.trim();
-    if (shift) school.shift = shift.trim();
-
-    const updatedSchool = await school.save();
-
-    res.json({
-      success: true,
-      message: 'School updated successfully',
-      data: {
-        school: {
-          id: updatedSchool._id,
-          schoolName: updatedSchool.schoolName,
-          schoolAddress: updatedSchool.schoolAddress,
-          timing: updatedSchool.timing,
-          shift: updatedSchool.shift,
-          formattedTiming: updatedSchool.getFormattedTiming(),
-          updatedAt: updatedSchool.updatedAt
-        }
-      }
-    });
-
+    await school.save();
+    res.json({ success: true, message: 'School updated successfully', data: { school: serializeSchool(school) } });
   } catch (error) {
-    console.error('Error updating school:', error);
-    
-    if (error.name === 'ValidationError') {
-      return res.status(400).json({ 
-        error: 'Validation failed',
-        details: Object.values(error.errors).map(err => err.message)
-      });
-    }
-
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to update school'
-    });
+    handleRouteError(res, error, 'Failed to update school');
   }
 });
 
-// Delete a school
+// Delete a school. Refused while active students still ride to it: deleting
+// it anyway used to leave those students pointing at a school that no
+// longer exists.
 router.delete('/:schoolId', async (req, res) => {
   try {
-    const { schoolId } = req.params;
+    const school = await findOwnSchool(req);
+    if (!school) return sendError(res, 404, 'School not found');
 
-    const school = await School.findByIdAndDelete(schoolId);
-    
-    if (!school) {
-      return res.status(404).json({ error: 'School not found' });
+    const activeStudents = await Student.countDocuments({ schoolId: school._id, isActive: true });
+    if (activeStudents > 0) {
+      return sendError(
+        res,
+        409,
+        `${school.schoolName} still has ${activeStudents} student${activeStudents === 1 ? '' : 's'}. Move them to another school or remove them first.`
+      );
     }
 
+    await school.deleteOne();
     res.json({
       success: true,
       message: 'School deleted successfully',
-      deletedSchool: {
-        id: school._id,
-        schoolName: school.schoolName
-      }
+      data: { deletedSchool: { id: school._id, schoolName: school.schoolName } }
     });
-
   } catch (error) {
-    console.error('Error deleting school:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to delete school'
-    });
-  }
-});
-
-// Check if user has any schools
-router.get('/check/:userId', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    console.log('Backend: Check schools endpoint called for userId:', userId);
-
-    // Validate user exists
-    const user = await User.findById(userId);
-    if (!user) {
-      console.log('Backend: User not found for userId:', userId);
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const schoolCount = await School.countDocuments({ userId });
-    console.log('Backend: School count for user:', schoolCount);
-    
-    const responseData = {
-      success: true,
-      message: 'School check completed successfully',
-      data: {
-        hasSchools: schoolCount > 0,
-        schoolCount
-      }
-    };
-    
-    console.log('Backend: Sending response:', JSON.stringify(responseData, null, 2));
-    res.json(responseData);
-
-  } catch (error) {
-    console.error('Error checking schools:', error);
-    res.status(500).json({ 
-      error: 'Internal server error',
-      message: 'Failed to check schools'
-    });
+    handleRouteError(res, error, 'Failed to delete school');
   }
 });
 

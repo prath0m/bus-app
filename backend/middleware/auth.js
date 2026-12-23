@@ -1,56 +1,58 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { JWT_SECRET, JWT_EXPIRES_IN } = require('../config');
+const { sendError } = require('../utils/http');
+const { phoneSuffix, phoneMatchQuery } = require('../utils/phone');
 
 // Verifies the Bearer token and attaches the user to req.user
 const authenticate = async (req, res, next) => {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
+  if (!token) {
+    return sendError(res, 401, 'Access token required');
+  }
+
   try {
-    const token = req.headers.authorization?.split(' ')[1];
-
-    if (!token) {
-      return res.status(401).json({
-        success: false,
-        message: 'Access token required'
-      });
-    }
-
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-super-secret-jwt-key');
+    const decoded = jwt.verify(token, JWT_SECRET);
     const user = await User.findById(decoded.userId);
-
     if (!user || !user.isActive) {
-      return res.status(401).json({
-        success: false,
-        message: 'Invalid or expired token'
-      });
+      return sendError(res, 401, 'Invalid or expired token');
     }
-
     req.user = user;
     next();
   } catch (error) {
-    res.status(401).json({
-      success: false,
-      message: 'Invalid or expired token'
-    });
+    return sendError(res, 401, 'Invalid or expired token');
   }
 };
 
 // Use after authenticate: requireRole('owner') or requireRole('owner', 'admin')
 const requireRole = (...roles) => (req, res, next) => {
-  if (!roles.includes(req.user.role)) {
-    return res.status(403).json({
-      success: false,
-      message: 'You do not have access to this feature'
-    });
+  if (!req.user || !roles.includes(req.user.role)) {
+    return sendError(res, 403, 'You do not have access to this feature');
   }
   next();
 };
 
-// Parents are linked to students by phone number. Numbers are stored in
-// mixed formats (+91..., 0..., plain 10 digits), so match on the last 10 digits.
-const phoneSuffix = (number = '') => number.replace(/\D/g, '').slice(-10);
+const requireOwner = [authenticate, requireRole('owner', 'admin')];
 
-const phoneMatchQuery = (number) => {
-  const suffix = phoneSuffix(number);
-  return { $regex: `${suffix}$` };
+// Several owner routes still carry the owner's id in the URL
+// (/schools/user/:userId). It must be the caller's own id: trusting it is how
+// anyone could read another owner's students before.
+const requireSelf = (param = 'userId') => (req, res, next) => {
+  if (String(req.params[param]) !== String(req.user._id)) {
+    return sendError(res, 403, 'You can only access your own data');
+  }
+  next();
 };
 
-module.exports = { authenticate, requireRole, phoneSuffix, phoneMatchQuery };
+const generateToken = (userId) => jwt.sign({ userId }, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+
+module.exports = {
+  authenticate,
+  requireRole,
+  requireOwner,
+  requireSelf,
+  generateToken,
+  phoneSuffix,
+  phoneMatchQuery,
+};

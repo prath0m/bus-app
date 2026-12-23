@@ -21,6 +21,8 @@ import EmptyState from '../components/ui/EmptyState';
 import { ThemeColors, radius, spacing } from '../utils/theme';
 import { useAppTheme, useThemedStyles } from '../context/ThemeContext';
 import { formatAgo } from '../utils/geo';
+import { formatCurrency, formatDate } from '../utils/format';
+import ChangePasswordSheet from '../components/ChangePasswordSheet';
 import { ParentMapMode } from './ParentMapScreen';
 
 // The bus card only needs a rough "is it moving" — the map polls faster
@@ -32,9 +34,10 @@ interface ParentHomeScreenProps {
   onHomeLocationLoaded: (home: HomeLocation | null) => void;
   onOpenMap: (mode: ParentMapMode) => void;
   onLogout: () => void;
+  onUserUpdate?: (user: User) => void;
 }
 
-const formatCurrency = (amount: number) => `₹${amount.toLocaleString('en-IN')}`;
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
 const ParentHomeScreen: React.FC<ParentHomeScreenProps> = ({
   user,
@@ -53,6 +56,7 @@ const ParentHomeScreen: React.FC<ParentHomeScreenProps> = ({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [history, setHistory] = useState<Record<string, Payment[]>>({});
   const [loadingHistoryId, setLoadingHistoryId] = useState<string | null>(null);
+  const [changingPassword, setChangingPassword] = useState(false);
 
   useEffect(() => {
     const backHandler = BackHandler.addEventListener('hardwareBackPress', () => true);
@@ -108,10 +112,11 @@ const ParentHomeScreen: React.FC<ParentHomeScreenProps> = ({
     }
   };
 
-  const confirmLogout = () => {
-    Alert.alert('Logout', 'Are you sure you want to log out?', [
+  const openAccountMenu = () => {
+    Alert.alert(`${user.firstName} ${user.lastName}`, user.email, [
+      { text: 'Change password', onPress: () => setChangingPassword(true) },
+      { text: 'Log out', style: 'destructive', onPress: onLogout },
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Logout', style: 'destructive', onPress: onLogout },
     ]);
   };
 
@@ -125,8 +130,8 @@ const ParentHomeScreen: React.FC<ParentHomeScreenProps> = ({
           <Text style={styles.greeting}>Hi, {user.firstName}</Text>
           <Text style={styles.subGreeting}>Here's your child's bus & fees</Text>
         </View>
-        <AnimatedPressable style={styles.iconButton} onPress={confirmLogout}>
-          <Ionicons name="log-out-outline" size={24} color={colors.textPrimary} />
+        <AnimatedPressable style={styles.iconButton} onPress={openAccountMenu} accessibilityLabel="Account">
+          <Ionicons name="person-circle-outline" size={28} color={colors.textPrimary} />
         </AnimatedPressable>
       </View>
 
@@ -232,14 +237,28 @@ const ParentHomeScreen: React.FC<ParentHomeScreenProps> = ({
                       </View>
 
                       <View style={styles.feeRow}>
-                        <View style={styles.flex}>
-                          <Text style={styles.feeLabel}>
-                            This month{child.currentPayment ? ` (${child.currentPayment.monthName})` : ''}
-                          </Text>
-                          <Text style={styles.feeAmount}>
-                            {formatCurrency(child.currentPayment?.amountDue ?? child.paymentAmount)}
-                          </Text>
-                        </View>
+                        {child.currentPayment ? (
+                          <View style={styles.flex}>
+                            <Text style={styles.feeLabel}>This month ({child.currentPayment.monthName})</Text>
+                            <Text style={styles.feeAmount}>{formatCurrency(child.currentPayment.amountDue)}</Text>
+                            {child.currentPayment.amountPaid > 0 && child.currentPayment.status !== 'Paid' && (
+                              <Text style={styles.feeNote}>
+                                {formatCurrency(child.currentPayment.amountPaid)} paid · {formatCurrency(child.currentPayment.amountDue - child.currentPayment.amountPaid)} left
+                              </Text>
+                            )}
+                          </View>
+                        ) : (
+                          <View style={styles.flex}>
+                            <Text style={styles.feeLabel}>
+                              {child.nextPayment
+                                ? `Next bill · ${MONTH_NAMES[child.nextPayment.month - 1]} ${child.nextPayment.year}`
+                                : 'No bill this month'}
+                            </Text>
+                            <Text style={styles.feeAmount}>
+                              {formatCurrency(child.nextPayment?.amount ?? child.paymentAmount)}
+                            </Text>
+                          </View>
+                        )}
                         {child.currentPayment && <StatusPill status={child.currentPayment.status} />}
                       </View>
 
@@ -265,8 +284,10 @@ const ParentHomeScreen: React.FC<ParentHomeScreenProps> = ({
                                 <Text style={styles.historyMonth}>{p.monthName} {p.year}</Text>
                                 <Text style={styles.historyMeta}>
                                   {p.status === 'Paid' && p.paidDate
-                                    ? `Paid ${new Date(p.paidDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}${p.paymentMode ? ` · ${p.paymentMode}` : ''}`
-                                    : `Due ${new Date(p.dueDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}`}
+                                    ? `Paid ${formatDate(p.paidDate)}${p.paymentMode ? ` · ${p.paymentMode}` : ''}`
+                                    : p.amountPaid > 0
+                                      ? `${formatCurrency(p.amountPaid)} paid · due ${formatDate(p.dueDate)}`
+                                      : `Due ${formatDate(p.dueDate)}`}
                                 </Text>
                               </View>
                               <Text style={styles.historyAmount}>{formatCurrency(p.amountDue)}</Text>
@@ -283,6 +304,7 @@ const ParentHomeScreen: React.FC<ParentHomeScreenProps> = ({
           )}
         </ScrollView>
       )}
+      <ChangePasswordSheet visible={changingPassword} onClose={() => setChangingPassword(false)} />
     </View>
   );
 };
@@ -467,6 +489,12 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     fontSize: 20,
     fontWeight: '800',
     color: colors.textPrimary,
+    marginTop: 2,
+  },
+  feeNote: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: colors.warning,
     marginTop: 2,
   },
   outstanding: {

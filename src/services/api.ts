@@ -1,30 +1,34 @@
 import Constants from 'expo-constants';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 // API Configuration
-// No hosted backend yet — the app talks to the Express server running on
-// your Mac (see backend/), so the phone must be on the same Wi-Fi network
-// and backend/server.js must be running. The Mac's LAN IP is taken from the
-// Expo dev server's address so it follows Wi-Fi changes automatically;
-// FALLBACK_HOST is only used when that isn't available (e.g. tunnel mode or
-// a release build) — update it with `ipconfig getifaddr en0` if needed.
+// By default the app talks to the Express server running on your computer
+// (see backend/), so the phone must be on the same Wi-Fi network and
+// backend/server.js must be running. The computer's LAN IP is taken from the
+// Expo dev server's address so it follows Wi-Fi changes automatically.
+//
+// For a hosted backend or a release build, set EXPO_PUBLIC_API_URL (e.g. in a
+// .env file at the project root): EXPO_PUBLIC_API_URL=https://api.example.com/api
+// EXPO_PUBLIC_API_PORT changes the port used for the local server (default 3001,
+// which must match PORT in backend/.env). FALLBACK_HOST is only used when the
+// dev server address isn't available (e.g. tunnel mode) — update it with
+// `ipconfig getifaddr en0` if needed.
 const FALLBACK_HOST = '192.168.224.215';
+const API_PORT = process.env.EXPO_PUBLIC_API_PORT || '3001';
 const devServerHost = Constants.expoConfig?.hostUri?.split(':')[0];
 const API_HOST = devServerHost && /^\d+\.\d+\.\d+\.\d+$/.test(devServerHost) ? devServerHost : FALLBACK_HOST;
-const API_BASE_URL = `http://${API_HOST}:3001/api`;
+export const API_BASE_URL = (process.env.EXPO_PUBLIC_API_URL || `http://${API_HOST}:${API_PORT}/api`).replace(/\/+$/, '');
 
 // Without a timeout, a request to an unreachable server hangs until the OS
 // gives up (often a minute or more), which stalls app startup.
-const REQUEST_TIMEOUT_MS = 8000;
+const REQUEST_TIMEOUT_MS = 10000;
 
 // API Response Interface
 interface ApiResponse<T> {
   success: boolean;
   message: string;
   data?: T;
-  errors?: Array<{
-    field: string;
-    message: string;
-  }>;
+  details?: string[];
 }
 
 // User Interfaces
@@ -79,6 +83,7 @@ export interface School {
   timing: string;
   shift: 'Morning' | 'Afternoon' | 'Evening' | 'Full Day';
   formattedTiming?: string;
+  studentCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -88,7 +93,8 @@ export interface CreateSchoolData {
   schoolAddress: string;
   timing: string;
   shift: string;
-  userId: string;
+  /** Ignored by the server (it uses the logged-in owner); kept for older callers */
+  userId?: string;
 }
 
 export interface SchoolResponse {
@@ -106,15 +112,18 @@ export interface CheckSchoolsResponse {
 }
 
 // Student Interfaces
+export type PaymentMode = 'Cash' | 'Online';
+export type PaymentPeriod = 'Monthly' | 'Quarterly' | 'Half Yearly' | 'Yearly' | 'Custom';
+
 export interface Student {
   id: string;
   name: string;
   dateOfJoining: string;
   formattedJoiningDate?: string;
-  school: School;
+  school: Pick<School, 'id' | 'schoolName' | 'schoolAddress' | 'timing' | 'shift'> | null;
   contactNumber: string;
-  paymentMode: 'Cash' | 'Online';
-  paymentPeriod: 'Monthly' | 'Quarterly' | 'Half Yearly' | 'Yearly' | 'Custom';
+  paymentMode: PaymentMode;
+  paymentPeriod: PaymentPeriod;
   totalYearlyPayment: number;
   paymentAmount?: number;
   isActive: boolean;
@@ -130,7 +139,8 @@ export interface CreateStudentData {
   paymentMode: string;
   paymentPeriod: string;
   totalYearlyPayment: number;
-  userId: string;
+  /** Ignored by the server (it uses the logged-in owner); kept for older callers */
+  userId?: string;
 }
 
 export interface StudentResponse {
@@ -157,6 +167,7 @@ export interface Payment {
     id: string;
     name: string;
     contactNumber: string;
+    paymentMode?: PaymentMode;
     school?: { id: string; schoolName: string };
   };
   year: number;
@@ -187,9 +198,19 @@ export interface PaymentDashboard {
 }
 
 export interface MarkPaidData {
-  amountPaid?: number;
-  paymentMode?: 'Cash' | 'Online';
+  /** Amount received now, added to what's already paid. Omit to pay off the rest. */
+  amount?: number;
+  paymentMode?: PaymentMode;
   paidDate?: string;
+  notes?: string;
+}
+
+export interface TrendMonth {
+  year: number;
+  month: number;
+  monthName: string;
+  billed: number;
+  collected: number;
 }
 
 // Parent / Map Interfaces
@@ -202,6 +223,8 @@ export interface ParentChild {
   school: { id: string; schoolName: string; schoolAddress: string; timing: string; shift: string } | null;
   owner: { id: string; name: string; mobileNumber: string } | null;
   currentPayment: Payment | null;
+  /** Set when nothing is billed this month: the next bill on their schedule */
+  nextPayment: { year: number; month: number; amount: number } | null;
   outstanding: number;
 }
 
@@ -232,8 +255,6 @@ export interface StudentWithoutHome {
 }
 
 // Storage helpers for token management
-import AsyncStorage from '@react-native-async-storage/async-storage';
-
 const TOKEN_KEY = 'auth_token';
 
 export const setAuthToken = async (token: string): Promise<void> => {
@@ -261,59 +282,93 @@ export const removeAuthToken = async (): Promise<void> => {
   }
 };
 
+// Called when a logged-in request comes back 401 (token expired or the
+// account was deactivated), so the app can return to the login screen
+// instead of showing broken, empty screens.
+let unauthorizedHandler: (() => void) | null = null;
+export const setUnauthorizedHandler = (handler: (() => void) | null) => {
+  unauthorizedHandler = handler;
+};
+
+export class ApiError extends Error {
+  status: number;
+  details: string[];
+  constructor(message: string, status: number, details: string[] = []) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.details = details;
+  }
+}
+
+// Server errors carry string details; older responses sent objects
+const formatDetails = (raw: unknown): string[] => {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((d) => (typeof d === 'string' ? d : d && typeof d === 'object' ? (d as any).msg || (d as any).message : ''))
+    .filter(Boolean);
+};
+
 // HTTP helper function
 const apiRequest = async <T>(
   endpoint: string,
   options: RequestInit = {}
 ): Promise<ApiResponse<T>> => {
+  const token = await getAuthToken();
+  const url = `${API_BASE_URL}${endpoint}`;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response: Response;
   try {
-    const token = await getAuthToken();
-    const fullUrl = `${API_BASE_URL}${endpoint}`;
-    
-    console.log('apiRequest: Making request to:', fullUrl);
-    console.log('apiRequest: Token exists:', !!token);
-    
-    const config: RequestInit = {
+    response = await fetch(url, {
+      ...options,
+      // Merge after spreading options, so passing headers can't drop the token
       headers: {
         'Content-Type': 'application/json',
-        ...(token && { Authorization: `Bearer ${token}` }),
-        ...options.headers,
+        Accept: 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(options.headers as Record<string, string> | undefined),
       },
-      ...options,
-    };
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    let response: Response;
-    try {
-      response = await fetch(fullUrl, { ...config, signal: options.signal ?? controller.signal });
-    } catch (error) {
-      if (controller.signal.aborted) {
-        throw new Error(`Could not reach the server at ${API_BASE_URL}. Make sure the backend is running and you're on the same Wi-Fi.`);
-      }
-      throw error;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-    console.log('apiRequest: Response status:', response.status);
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      // Extract detailed error message
-      const errorMessage = data.message || data.error || 'Something went wrong';
-      const errorDetails = data.details || data.errors || [];
-      const fullErrorMessage = errorDetails.length > 0 
-        ? `${errorMessage}: ${errorDetails.join(', ')}`
-        : errorMessage;
-      throw new Error(fullErrorMessage);
-    }
-
-    return data;
+      signal: options.signal ?? controller.signal,
+    });
   } catch (error) {
-    console.error('API Request Error:', error);
-    throw error;
+    throw new ApiError(
+      controller.signal.aborted
+        ? `Could not reach the server at ${API_BASE_URL}. Make sure the backend is running and you're on the same Wi-Fi.`
+        : 'Network error. Please check your internet connection and try again.',
+      0
+    );
+  } finally {
+    clearTimeout(timeoutId);
   }
+
+  // A proxy or a crashed server can answer with HTML; don't fail with a JSON
+  // parse error the user can't make sense of
+  const text = await response.text();
+  let data: any = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { message: response.ok ? 'Unexpected response from the server' : `Server error (${response.status})` };
+  }
+
+  if (!response.ok) {
+    const isAuthAttempt = endpoint.startsWith('/auth/login') || endpoint.startsWith('/auth/signup');
+    if (response.status === 401 && token && !isAuthAttempt) {
+      await removeAuthToken();
+      unauthorizedHandler?.();
+    }
+    const details = formatDetails(data.details ?? data.errors);
+    const message = data.message || data.error || 'Something went wrong';
+    throw new ApiError(
+      details.length > 0 && !details.includes(message) ? `${message}: ${details.join(', ')}` : message,
+      response.status,
+      details
+    );
+  }
+
+  return data;
 };
 
 // Auth API functions
@@ -395,7 +450,7 @@ export const userAPI = {
   },
 
   // Update user profile
-  updateProfile: async (userData: Partial<User>): Promise<User> => {
+  updateProfile: async (userData: Partial<Pick<User, 'firstName' | 'lastName' | 'email' | 'mobileNumber' | 'busRoute'>>): Promise<User> => {
     const response = await apiRequest<{ user: User }>('/users/profile', {
       method: 'PUT',
       body: JSON.stringify(userData),
@@ -406,6 +461,14 @@ export const userAPI = {
     }
 
     throw new Error(response.message || 'Failed to update profile');
+  },
+
+  // Change password (needs the current one)
+  changePassword: async (currentPassword: string, newPassword: string): Promise<void> => {
+    await apiRequest('/users/password', {
+      method: 'PUT',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
   },
 };
 
@@ -474,40 +537,13 @@ export const schoolAPI = {
 
   // Check if user has any schools
   checkUserSchools: async (userId: string): Promise<CheckSchoolsResponse> => {
-    try {
-      console.log('API: Calling checkUserSchools for userId:', userId);
-      console.log('API: Full URL will be:', `${API_BASE_URL}/schools/check/${userId}`);
-      
-      const response = await apiRequest<any>(`/schools/check/${userId}`);
-      
-      console.log('API: Raw response from checkUserSchools:', JSON.stringify(response, null, 2));
-      console.log('API: response.success:', response.success);
-      console.log('API: response.data:', response.data);
-      console.log('API: Type of response.data:', typeof response.data);
+    const response = await apiRequest<CheckSchoolsResponse>(`/schools/check/${userId}`);
 
-      // Check if response has the expected structure
-      if (response && response.success) {
-        if (response.data && typeof response.data.hasSchools !== 'undefined') {
-          console.log('API: Found data.hasSchools, returning:', response.data);
-          return response.data;
-        } else if (typeof (response as any).hasSchools !== 'undefined') {
-          // In case the backend returns data directly without nesting
-          console.log('API: Found direct hasSchools, returning:', {
-            hasSchools: (response as any).hasSchools,
-            schoolCount: (response as any).schoolCount || 0
-          });
-          return {
-            hasSchools: (response as any).hasSchools,
-            schoolCount: (response as any).schoolCount || 0
-          };
-        }
-      }
-
-      throw new Error(response?.message || 'Invalid response structure');
-    } catch (error) {
-      console.error('API: Error in checkUserSchools:', error);
-      throw error;
+    if (response.success && response.data) {
+      return response.data;
     }
+
+    throw new Error(response.message || 'Failed to check schools');
   },
 };
 
@@ -561,7 +597,7 @@ export const studentAPI = {
   },
 
   // Update a student
-  updateStudent: async (studentId: string, studentData: Partial<CreateStudentData>): Promise<Student> => {
+  updateStudent: async (studentId: string, studentData: Partial<Omit<CreateStudentData, 'userId'>>): Promise<Student> => {
     const response = await apiRequest<{student: Student}>(`/students/${studentId}`, {
       method: 'PUT',
       body: JSON.stringify(studentData),
@@ -633,7 +669,8 @@ export const paymentAPI = {
     throw new Error(response.message || 'Failed to fetch payment history');
   },
 
-  // Mark a single month's payment as paid
+  // Record a payment for one month: `amount` for a partial payment, or
+  // nothing to pay off whatever is still owed
   markPaid: async (paymentId: string, data: MarkPaidData = {}): Promise<Payment> => {
     const response = await apiRequest<{ payment: Payment }>(`/payments/${paymentId}/mark-paid`, {
       method: 'PUT',
@@ -645,6 +682,30 @@ export const paymentAPI = {
     }
 
     throw new Error(response.message || 'Failed to mark payment as paid');
+  },
+
+  // Undo a payment recorded by mistake
+  markUnpaid: async (paymentId: string): Promise<Payment> => {
+    const response = await apiRequest<{ payment: Payment }>(`/payments/${paymentId}/mark-unpaid`, {
+      method: 'PUT',
+    });
+
+    if (response.success && response.data) {
+      return response.data.payment;
+    }
+
+    throw new Error(response.message || 'Failed to undo payment');
+  },
+
+  // Billed vs collected for each of the last `months` months
+  getTrend: async (userId: string, months = 6): Promise<TrendMonth[]> => {
+    const response = await apiRequest<{ months: TrendMonth[] }>(`/payments/trend/${userId}?months=${months}`);
+
+    if (response.success && response.data) {
+      return response.data.months;
+    }
+
+    throw new Error(response.message || 'Failed to fetch collection trend');
   },
 
   // Mark several months as paid at once (advance / lump-sum payments)

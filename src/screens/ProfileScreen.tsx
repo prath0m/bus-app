@@ -15,6 +15,10 @@ import BottomNavigation, { TabName } from '../components/BottomNavigation';
 import { AnimatedPressable, FadeInView } from '../components/ui/Animated';
 import { ThemeColors, radius, spacing } from '../utils/theme';
 import { useAppTheme, useThemedStyles } from '../context/ThemeContext';
+import ChangePasswordSheet from '../components/ChangePasswordSheet';
+import { isValidEmail } from '../utils/validation';
+import { isValidPhone, normalizePhone } from '../utils/phone';
+import { formatDate } from '../utils/format';
 
 interface ProfileScreenProps {
   onNavigateToMap?: () => void;
@@ -26,6 +30,7 @@ interface ProfileScreenProps {
   onNavigateToPayment?: () => void;
   onNavigateToCreate?: () => void;
   onNavigateToRoutes?: () => void;
+  onNavigateToSettings?: () => void;
 }
 
 const ProfileScreen: React.FC<ProfileScreenProps> = ({
@@ -37,12 +42,14 @@ const ProfileScreen: React.FC<ProfileScreenProps> = ({
   onNavigateToHome,
   onNavigateToPayment,
   onNavigateToCreate,
-  onNavigateToRoutes
+  onNavigateToRoutes,
+  onNavigateToSettings,
 }) => {
   const { colors } = useAppTheme();
   const styles = useThemedStyles(createStyles);
   const [isEditing, setIsEditing] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
   const activeTab: TabName = 'profile';
 
   useEffect(() => {
@@ -96,21 +103,24 @@ const ProfileScreen: React.FC<ProfileScreenProps> = ({
       return;
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(formData.email)) {
+    if (!isValidEmail(formData.email)) {
       Alert.alert('Error', 'Please enter a valid email address');
       return;
     }
 
-    const phoneRegex = /^[0-9]{10}$/;
-    if (!phoneRegex.test(formData.mobileNumber)) {
-      Alert.alert('Error', 'Please enter a valid 10-digit mobile number');
+    if (!isValidPhone(formData.mobileNumber)) {
+      Alert.alert('Error', 'Please enter a valid mobile number');
       return;
     }
 
     setIsLoading(true);
     try {
-      const updatedUser = await userAPI.updateProfile(formData);
+      const updatedUser = await userAPI.updateProfile({
+        firstName: formData.firstName.trim(),
+        lastName: formData.lastName.trim(),
+        email: formData.email.trim().toLowerCase(),
+        mobileNumber: normalizePhone(formData.mobileNumber),
+      });
       onUserUpdate(updatedUser);
       setIsEditing(false);
       Alert.alert('Success', 'Profile updated successfully!');
@@ -239,8 +249,8 @@ const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 onChangeText={(value) => handleInputChange('mobileNumber', value)}
                 placeholder="Enter mobile number"
                 placeholderTextColor={colors.textTertiary}
-                keyboardType="numeric"
-                maxLength={10}
+                keyboardType="phone-pad"
+                maxLength={16}
                 editable={!isLoading}
               />
             ) : (
@@ -273,6 +283,27 @@ const ProfileScreen: React.FC<ProfileScreenProps> = ({
             </View>
           )}
 
+          {!isEditing && (
+            <>
+              <Text style={[styles.sectionTitle, { marginTop: spacing(6) }]}>Account</Text>
+              <AnimatedPressable style={styles.linkRow} onPress={() => setChangingPassword(true)}>
+                <Ionicons name="key-outline" size={20} color={colors.textPrimary} />
+                <Text style={styles.linkText}>Change password</Text>
+                <Ionicons name="chevron-forward" size={18} color={colors.textTertiary} />
+              </AnimatedPressable>
+              {onNavigateToSettings && (
+                <AnimatedPressable style={styles.linkRow} onPress={onNavigateToSettings}>
+                  <Ionicons name="settings-outline" size={20} color={colors.textPrimary} />
+                  <Text style={styles.linkText}>Settings</Text>
+                  <Ionicons name="chevron-forward" size={18} color={colors.textTertiary} />
+                </AnimatedPressable>
+              )}
+              {user.lastLogin && (
+                <Text style={styles.metaText}>Last login {formatDate(user.lastLogin)} · Member since {formatDate(user.createdAt)}</Text>
+              )}
+            </>
+          )}
+
           {/* Logout Button */}
           {!isEditing && (
             <View style={styles.logoutSection}>
@@ -287,6 +318,8 @@ const ProfileScreen: React.FC<ProfileScreenProps> = ({
           )}
         </View>
       </ScrollView>
+
+      <ChangePasswordSheet visible={changingPassword} onClose={() => setChangingPassword(false)} />
 
       {/* Bottom Navigation */}
       <BottomNavigation
@@ -419,6 +452,28 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     color: colors.textSecondary,
     fontSize: 15,
     fontWeight: '700',
+  },
+  linkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing(3),
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing(4),
+    paddingVertical: spacing(3.5),
+    marginBottom: spacing(2.5),
+  },
+  linkText: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.textPrimary,
+  },
+  metaText: {
+    fontSize: 12,
+    color: colors.textTertiary,
+    marginTop: spacing(1),
+    textAlign: 'center',
   },
   logoutSection: {
     marginTop: spacing(8),

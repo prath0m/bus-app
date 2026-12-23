@@ -268,7 +268,7 @@ const SettingsScreen: React.FC<SettingsScreenProps> = ({ onBack }) => {
         <Text style={styles.sectionLabel}>WhatsApp Reminder Message</Text>
         <Card style={styles.card}>
           <Text style={styles.rowSubtitle}>
-            Placeholders: {'{name}'} {'{amount}'} {'{month}'} {'{year}'} {'{ownerName}'}
+            Placeholders: {'{name}'} {'{amount}'} {'{month}'} {'{year}'} {'{dueDate}'} {'{ownerName}'}
           </Text>
           <TextInput
             style={styles.templateInput}

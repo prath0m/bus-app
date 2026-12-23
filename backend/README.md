@@ -1,196 +1,193 @@
-# School Bus Payment Tracker - Backend Setup
+# School Bus Payment Tracker: Backend
 
-This backend provides MongoDB integration for the School Bus Payment Tracker React Native app.
+Express + MongoDB API for the School Bus Payment Tracker app.
 
-## Prerequisites
+## Setup
 
-- Node.js (v16 or higher)
-- MongoDB (local installation or MongoDB Atlas)
-- npm or yarn
-
-## Quick Start
-
-### 1. Install Dependencies
+Requires Node.js 18+ and MongoDB (local or Atlas).
 
 ```bash
 cd backend
 npm install
 ```
 
-### 2. Environment Configuration
-
-The `.env` file is already configured with default values. For production, update these variables:
+Create `backend/.env`:
 
 ```env
-# MongoDB Configuration
 MONGODB_URI=mongodb://localhost:27017/school-bus-tracker
-
-# Server Configuration
-PORT=3000
-
-# JWT Secret (CHANGE THIS IN PRODUCTION!)
-JWT_SECRET=your-super-secret-jwt-key-change-this-in-production
-
-# JWT Expiration
+PORT=3001
+JWT_SECRET=change-me-to-a-long-random-string
 JWT_EXPIRES_IN=7d
+
+# Optional
+NODE_ENV=development
+CORS_ORIGIN=*                  # comma-separated origins, or * for any
+RATE_LIMIT_WINDOW_MS=900000    # login / sign-up rate-limit window (15 min)
+RATE_LIMIT_MAX_REQUESTS=20     # attempts per IP + email in that window
+TRUST_PROXY=false              # true behind a reverse proxy (Nginx, Render, …)
 ```
 
-### 3. Start MongoDB
+In production (`NODE_ENV=production`) the server refuses to start without `JWT_SECRET`.
 
-**Local MongoDB:**
+Start it:
+
 ```bash
-mongod
+npm run dev   # nodemon, restarts on changes
+npm start     # plain node
 ```
 
-**MongoDB Atlas:**
-Update `MONGODB_URI` in `.env` with your Atlas connection string.
+The API listens on `http://localhost:3001/api` (all interfaces, so phones on the same Wi-Fi can reach it).
 
-### 4. Start the Backend Server
+Create the first owner account (owners can't sign up in the app):
 
 ```bash
-# Development mode with auto-restart
-npm run dev
-
-# Production mode
-npm start
+npm run create-owner -- --first Ramesh --last Patil --email owner@example.com --mobile 9876543210 --password secret123
 ```
 
-The server will start on `http://localhost:3000`
+## Tests
 
-## API Endpoints
-
-### Authentication
-
-- `POST /api/auth/signup` - Register new user
-- `POST /api/auth/login` - Login user  
-- `POST /api/auth/verify` - Verify JWT token
-
-### User Management
-
-- `GET /api/users/profile` - Get user profile (requires auth)
-- `PUT /api/users/profile` - Update user profile (requires auth)
-- `GET /api/users` - Get all users (admin only)
-
-### Health Check
-
-- `GET /api/health` - Server health status
-
-## API Request Examples
-
-### Signup
-```json
-POST /api/auth/signup
-{
-  "firstName": "Vijay",
-  "lastName": "Bhuva", 
-  "email": "vijaybhuva90@gmail.com",
-  "mobileNumber": "+919876543210",
-  "password": "securepassword",
-  "busRoute": "Route A"
-}
+```bash
+npm test
 ```
 
-### Login
-```json
-POST /api/auth/login
-{
-  "email": "vijaybhuva90@gmail.com",
-  "password": "securepassword"
-}
+The suite starts a throwaway in-memory MongoDB (`mongodb-memory-server`). It never connects to the database in `.env`. It covers authentication and rate limiting, owner and parent isolation, billing schedules for every payment period, partial payments and undo, the dashboard and trend totals, school and student edits, profile and password changes, parent sign-up, and the ledger repair script.
+
+## Repairing old bills
+
+Before this version, students on **Quarterly**, **Half Yearly** and **Yearly** plans were billed their full period fee every month. The billing code is fixed, but bills already created stay in the database until you clean them up:
+
+```bash
+npm run repair-ledger              # dry run: lists what would change, changes nothing
+npm run repair-ledger -- --apply   # deletes the extra unpaid bills
 ```
 
-## Database Schema
+It only deletes **unpaid** bills that fall outside a student's schedule. Off-schedule bills that already have a payment recorded are kept and listed so you can review them, and so are Custom-plan bills that look unusual. Run the dry run first, and back up the database before using `--apply`.
 
-### User Model
-```javascript
-{
-  firstName: String (required),
-  lastName: String (required),
-  email: String (required, unique),
-  mobileNumber: String (required),
-  password: String (required, hashed),
-  busRoute: String,
-  OwnerId: String (unique),
-  role: String (enum: ['owner', 'parent', 'admin']),
-  isActive: Boolean (default: true),
-  lastLogin: Date,
-  createdAt: Date,
-  updatedAt: Date
-}
-```
+## How billing works
 
-## Security Features
+Bills are created on demand for each student, one per billing period, from the month they joined until the current month. They are due on the 5th.
 
-- Password hashing with bcrypt
-- JWT token authentication
-- Input validation and sanitization
-- Helmet.js for security headers
-- CORS configuration
-- Environment variable protection
+| `paymentPeriod` | Bills | `amountDue` per bill |
+|-----------------|-------|----------------------|
+| Monthly | every month | `totalYearlyPayment / 12` |
+| Quarterly | every 3 months | `totalYearlyPayment / 4` |
+| Half Yearly | every 6 months | `totalYearlyPayment / 2` |
+| Yearly | every 12 months | `totalYearlyPayment` |
+| Custom | none automatically; created by `POST /api/payments/create-term` | term total split across its months |
 
-## React Native Integration
+When a student's period, fee or join date changes, their unpaid bills from the current month onward are rebuilt. Bills with a payment recorded are never changed.
 
-The React Native app automatically connects to this backend using the API service located at `src/services/api.ts`.
+## API endpoints
 
-### Development
-- API calls use `http://localhost:3000/api`
+All responses are JSON: `{ "success": true, ... }`, or `{ "success": false, "message": "...", "details": [...] }` on errors.
 
-### Production
-- Update `API_BASE_URL` in `src/services/api.ts`
+Send `Authorization: Bearer <token>` on every route except sign-up, login and health. **Owner** routes need an owner (or admin) account and only read or change that owner's own schools, students and payments. Routes with `:userId` must use the logged-in owner's own id.
 
-## Testing the API
+### Auth (`/api/auth`)
 
-### Using curl:
+| Method | Path | Notes |
+|--------|------|-------|
+| POST | `/signup` | Parent sign-up: `firstName`, `lastName`, `email`, `mobileNumber`, `password`. The mobile number must match a student's contact number. Rate limited |
+| POST | `/login` | `email`, `password` → `{ token, user }`. Rate limited |
+| POST | `/verify` | Checks the token and returns the user |
+
+### Users (`/api/users`)
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/profile` | Current user |
+| PUT | `/profile` | `firstName`, `lastName`, `email`, `busRoute`; `mobileNumber` for owners only (a parent's number links them to their children) |
+| PUT | `/password` | `currentPassword`, `newPassword` (6+ characters) |
+| GET | `/` | All users (admin only) |
+
+### Schools (`/api/schools`, owner)
+
+| Method | Path | Notes |
+|--------|------|-------|
+| POST | `/create` | `schoolName`, `schoolAddress`, `timing`, `shift` (Morning, Afternoon, Evening, Full Day) |
+| GET | `/` or `/user/:userId` | Schools with `studentCount` |
+| GET | `/check/:userId` | `{ hasSchools, schoolCount }` |
+| GET / PUT / DELETE | `/:schoolId` | DELETE answers 409 while the school still has students |
+
+### Students (`/api/students`, owner)
+
+| Method | Path | Notes |
+|--------|------|-------|
+| POST | `/create` | `name`, `schoolId`, `contactNumber`, `paymentMode` (Cash, Online), `paymentPeriod`, `totalYearlyPayment`, optional `dateOfJoining` (YYYY-MM-DD) |
+| GET | `/` or `/user/:userId` | Active students, sorted by name |
+| GET | `/school/:schoolId` | Students at one school |
+| GET | `/check/:userId` | `{ hasStudents, studentCount }` |
+| GET / PUT | `/:studentId` | PUT accepts any create field, including a new `schoolId` |
+| DELETE | `/:studentId` | Removes the student from lists; payment history is kept |
+
+### Payments (`/api/payments`, owner)
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/dashboard/:userId?year=&month=` | Every student's bill for a month, plus totals |
+| GET | `/trend/:userId?months=6` | Billed vs collected for the last 1-12 months |
+| GET | `/recent/:userId?limit=5` | Latest recorded payments (up to 20) |
+| GET | `/student/:studentId` | One student's full history |
+| PUT | `/:paymentId/mark-paid` | `amount` adds a (partial) payment; with no amount, the rest is paid off. Optional `paymentMode` (defaults to the student's), `paidDate`, `notes` |
+| PUT | `/:paymentId/mark-unpaid` | Undo: clears the recorded payment |
+| POST | `/bulk-mark-paid` | `paymentIds` (up to 60), optional `paymentMode`, `paidDate` |
+| POST | `/create-term` | `studentId`, `startYear`, `startMonth`, `durationMonths` (1-36), `totalAmount` |
+| PUT | `/:paymentId` | Edit `amountDue` or `notes` |
+
+### Parent (`/api/parent`, parent)
+
+| Method | Path | Notes |
+|--------|------|-------|
+| GET | `/children` | Children with this month's bill (or `nextPayment`), outstanding total and the parent's home location |
+| GET | `/children/:studentId/payments` | One child's history |
+| GET | `/bus-locations` | Live location of each bus carrying the parent's children |
+| PUT | `/home-location` | `latitude`, `longitude`, optional `address` |
+
+### Location (`/api/location`, owner)
+
+| Method | Path | Notes |
+|--------|------|-------|
+| PUT | `/bus` | `latitude`, `longitude`, optional `heading`, `speed` |
+| POST | `/bus/stop` | Stop sharing |
+| GET | `/bus` | Last shared location |
+| GET | `/homes` | Parents' home locations, and students still missing one |
+
+### Health
+
+`GET /api/health` → `{ "status": "OK", ... }`
+
+## Examples
 
 ```bash
 # Health check
-curl http://localhost:3000/api/health
+curl http://localhost:3001/api/health
 
-# Signup
-curl -X POST http://localhost:3000/api/auth/signup \
+# Log in (the response contains a token)
+curl -X POST http://localhost:3001/api/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"firstName":"Test","lastName":"User","email":"test@example.com","mobileNumber":"+919876543210","password":"password123"}'
+  -d '{"email":"owner@example.com","password":"secret123"}'
 
-# Login  
-curl -X POST http://localhost:3000/api/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email":"test@example.com","password":"password123"}'
+# List your schools with that token
+curl http://localhost:3001/api/schools -H "Authorization: Bearer <token>"
 ```
-
-## Production Deployment
-
-1. Set `NODE_ENV=production` in `.env`
-2. Update `JWT_SECRET` to a secure random string
-3. Use MongoDB Atlas or secure MongoDB instance
-4. Configure proper CORS origins
-5. Use PM2 or similar for process management
-6. Set up reverse proxy with Nginx
-7. Enable HTTPS/SSL certificates
 
 ## Troubleshooting
 
-### MongoDB Connection Issues
-- Ensure MongoDB is running
-- Check connection string in `.env`
-- Verify network connectivity for Atlas
+- **`Port 3001 is already in use`**: another server (often an older copy of this one) is running. Stop it or set a different `PORT`. If you change the port, set `EXPO_PUBLIC_API_PORT` for the app as well.
+- **App can't reach the API from a phone**: the phone and computer must be on the same Wi-Fi, and the firewall must allow port 3001. For a hosted backend set `EXPO_PUBLIC_API_URL` in the app's `.env`.
+- **MongoDB connection errors**: check `MONGODB_URI`. For Atlas, allow your IP under Network Access.
 
-### API Connection from React Native
-- Ensure backend server is running
-- Check network connectivity
-- Verify API_BASE_URL in React Native app
-- Use device IP instead of localhost for physical devices
-
-## File Structure
+## Structure
 
 ```
 backend/
-├── models/
-│   └── User.js          # User data model
-├── routes/
-│   ├── auth.js          # Authentication routes
-│   └── users.js         # User management routes
-├── .env                 # Environment variables
-├── package.json         # Dependencies and scripts
-├── server.js           # Express server setup
-└── README.md           # This file
+├── server.js          # connects to MongoDB, starts the server, graceful shutdown
+├── app.js             # Express app: security headers, CORS, routes, JSON errors
+├── config.js          # environment settings
+├── middleware/        # auth.js (JWT, roles, ownership), rateLimit.js
+├── models/            # User, School, Student, Payment, BusLocation
+├── routes/            # auth, users, schools, students, payments, parent, location
+├── utils/             # http errors, phone + email normalization, serializers
+├── scripts/           # createOwner.js, repairLedger.js
+└── test/              # API tests (in-memory MongoDB)
 ```

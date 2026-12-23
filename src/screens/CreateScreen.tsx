@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, ScrollView, Alert, TextInput, Modal, BackHandler } from 'react-native';
+import React, { useState, useEffect, useCallback } from 'react';
+import { View, Text, StyleSheet, ScrollView, Alert, TextInput, Modal, BackHandler, Pressable, RefreshControl } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Contacts from 'expo-contacts';
 import BottomNavigation, { TabName } from '../components/BottomNavigation';
@@ -9,6 +9,8 @@ import { useAppTheme, useThemedStyles } from '../context/ThemeContext';
 import TermPicker from '../components/ui/TermPicker';
 import { AnimatedPressable, FadeInView } from '../components/ui/Animated';
 import { MonthYear } from '../utils/monthRange';
+import { isValidISODate, pluralize, toLocalISODate } from '../utils/format';
+import { isValidIndianMobile, isValidPhone, normalizePhone } from '../utils/phone';
 
 interface CreateScreenProps {
   onNavigateToMap?: () => void;
@@ -56,6 +58,31 @@ const getGroupedTimes = () => {
 // Payment options for student form
 const paymentModeOptions = ['Cash', 'Online'];
 const paymentPeriodOptions = ['Monthly', 'Quarterly', 'Half Yearly', 'Yearly', 'Custom'];
+const shiftOptions = ['Morning', 'Afternoon', 'Evening', 'Full Day'];
+
+// Defaults must be values the picker offers, or nothing shows as selected
+const DEFAULT_START_TIME = '8:00 AM';
+const DEFAULT_END_TIME = '2:00 PM';
+
+// "8:30 PM" -> minutes after midnight, to check the end time is after the start
+const timeToMinutes = (time: string): number => {
+  const match = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/i.exec(time.trim());
+  if (!match) return NaN;
+  let hours = parseInt(match[1], 10) % 12;
+  if (match[3].toUpperCase() === 'PM') hours += 12;
+  return hours * 60 + parseInt(match[2], 10);
+};
+
+const emptyStudentForm = () => ({
+  name: '',
+  // Local date, not toISOString(): in India that is still "yesterday" before 5:30 AM
+  dateOfJoining: toLocalISODate(),
+  schoolId: '',
+  contactNumber: '',
+  paymentMode: '',
+  paymentPeriod: '',
+  totalYearlyPayment: '',
+});
 
 const CreateScreen: React.FC<CreateScreenProps> = ({
   onNavigateToMap,
@@ -85,18 +112,14 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
 
   // Time picker states
   const [showTimeModal, setShowTimeModal] = useState(false);
-  const [startTime, setStartTime] = useState('08:00');
-  const [endTime, setEndTime] = useState('14:00');
-  
+  const [startTime, setStartTime] = useState(DEFAULT_START_TIME);
+  const [endTime, setEndTime] = useState(DEFAULT_END_TIME);
+  const [editingSchoolId, setEditingSchoolId] = useState<string | null>(null);
+
   // Shift dropdown state
   const [showShiftModal, setShowShiftModal] = useState(false);
-  
-  // Shift options
-  const shiftOptions = [
-    'Morning',
-    'Afternoon', 
-    'Evening'
-  ];
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Student form states
   const [showStudentForm, setShowStudentForm] = useState(false);
@@ -104,16 +127,7 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
   const [userSchools, setUserSchools] = useState<School[]>([]);
   const [schoolStudents, setSchoolStudents] = useState<{ [key: string]: Student[] }>({});
   const [expandedSchool, setExpandedSchool] = useState<string | null>(null);
-  const [showListView, setShowListView] = useState(false);
-  const [studentForm, setStudentForm] = useState({
-    name: '',
-    dateOfJoining: new Date().toISOString().split('T')[0], // Today's date in YYYY-MM-DD format
-    schoolId: '',
-    contactNumber: '',
-    paymentMode: '',
-    paymentPeriod: '',
-    totalYearlyPayment: ''
-  });
+  const [studentForm, setStudentForm] = useState(emptyStudentForm);
 
   // Student form dropdown states
   const [showSchoolDropdown, setShowSchoolDropdown] = useState(false);
@@ -133,117 +147,149 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
   const [termDuration, setTermDuration] = useState(4);
   const [termAmount, setTermAmount] = useState('');
   
-  // Check if user has created any schools
-  useEffect(() => {
-    checkUserSchools();
-  }, []);
+  // One request for every student, grouped by school, instead of one per school
+  const loadSchoolsAndStudents = useCallback(async () => {
+    const [schools, students] = await Promise.all([
+      schoolAPI.getUserSchools(user.id),
+      studentAPI.getUserStudents(user.id),
+    ]);
+    const studentsMap: { [key: string]: Student[] } = {};
+    schools.forEach(school => { studentsMap[school.id] = []; });
+    students.forEach(student => {
+      const schoolId = student.school?.id;
+      if (schoolId && studentsMap[schoolId]) studentsMap[schoolId].push(student);
+    });
+    setUserSchools(schools);
+    setAvailableSchools(schools);
+    setSchoolStudents(studentsMap);
+    setHasSchool(schools.length > 0);
+    return schools;
+  }, [user.id]);
 
-  // Load schools and students when hasSchool changes
-  useEffect(() => {
-    if (hasSchool && !showSchoolForm) {
-      loadSchoolsAndStudents();
+  const loadAll = useCallback(async () => {
+    try {
+      setLoadError(null);
+      await loadSchoolsAndStudents();
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : 'Could not load your schools');
+    } finally {
+      setIsLoading(false);
     }
-  }, [hasSchool]);
+  }, [loadSchoolsAndStudents]);
 
-  // Log when showListView changes
   useEffect(() => {
-    console.log('showListView changed to:', showListView);
-  }, [showListView]);
+    loadAll();
+  }, [loadAll]);
 
-  // Handle Android back button
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    await loadAll();
+    setRefreshing(false);
+  };
+
+  // Android back closes an open form first, and only then leaves the screen
   useEffect(() => {
     const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
-      onBack();
+      if (showStudentForm) {
+        handleCancelStudentForm();
+      } else if (showSchoolForm) {
+        handleCancelForm();
+      } else {
+        onBack();
+      }
       return true;
     });
-
     return () => backHandler.remove();
-  }, []);
+  }, [showStudentForm, showSchoolForm, onBack]);
 
-  const checkUserSchools = async () => {
-    try {
-      console.log('Checking schools for user:', user.id);
-      
-      // Make API call to check if user has schools
-      const schoolCheck = await schoolAPI.checkUserSchools(user.id);
-      
-      console.log('School check result:', schoolCheck);
-      console.log('Type of schoolCheck:', typeof schoolCheck);
-      console.log('Keys in schoolCheck:', schoolCheck ? Object.keys(schoolCheck) : 'null/undefined');
-      
-      if (schoolCheck && typeof schoolCheck.hasSchools !== 'undefined') {
-        console.log('Setting hasSchool to:', schoolCheck.hasSchools);
-        setHasSchool(schoolCheck.hasSchools);
-        
-        // If user has schools, load them and show the list view
-        if (schoolCheck.hasSchools) {
-          console.log('User has schools, loading list view...');
-          await loadSchoolsAndStudents();
-          setShowListView(true);
-        }
-      } else {
-        console.log('Invalid school check response, defaulting to false');
-        setHasSchool(false);
-      }
-      setIsLoading(false);
-    } catch (error) {
-      console.error('Error checking user schools:', error);
-      // On error, assume no schools and let user try to create
-      setHasSchool(false);
-      setIsLoading(false);
-    }
-  };  const handleCreateSchool = () => {
+  const resetSchoolForm = () => {
+    setSchoolForm({ schoolName: '', schoolAddress: '', timing: '', shift: '' });
+    setStartTime(DEFAULT_START_TIME);
+    setEndTime(DEFAULT_END_TIME);
+    setEditingSchoolId(null);
+  };
+
+  const handleCreateSchool = () => {
+    resetSchoolForm();
     setShowSchoolForm(true);
   };
 
+  const handleEditSchool = (school: School) => {
+    setSchoolForm({
+      schoolName: school.schoolName,
+      schoolAddress: school.schoolAddress,
+      timing: school.timing,
+      shift: school.shift,
+    });
+    // Reopen the picker on the saved times when they are ones it offers
+    const [start, end] = school.timing.split(' - ').map(part => part.trim());
+    setStartTime(timeOptions.includes(start) ? start : DEFAULT_START_TIME);
+    setEndTime(timeOptions.includes(end) ? end : DEFAULT_END_TIME);
+    setEditingSchoolId(school.id);
+    setShowSchoolForm(true);
+  };
+
+  const handleDeleteSchool = (school: School) => {
+    const count = schoolStudents[school.id]?.length ?? 0;
+    if (count > 0) {
+      Alert.alert(
+        'School still has students',
+        `Move the ${pluralize(count, 'student')} at ${school.schoolName} to another school, or remove them, before deleting it.`
+      );
+      return;
+    }
+    Alert.alert('Delete school?', `${school.schoolName} will be removed from your list.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          try {
+            await schoolAPI.deleteSchool(school.id);
+            setExpandedSchool(null);
+            await loadAll();
+          } catch (error) {
+            Alert.alert('Could not delete school', error instanceof Error ? error.message : 'Please try again.');
+          }
+        },
+      },
+    ]);
+  };
+
   const handleFormSubmit = async () => {
-    // Validate form
-    if (!schoolForm.schoolName.trim() || !schoolForm.schoolAddress.trim() || 
+    if (!schoolForm.schoolName.trim() || !schoolForm.schoolAddress.trim() ||
         !schoolForm.timing.trim() || !schoolForm.shift.trim()) {
-      Alert.alert('Error', 'Please fill in all fields.');
+      Alert.alert('Missing details', 'Please fill in the name, address, timing and shift.');
       return;
     }
 
+    const schoolData = {
+      schoolName: schoolForm.schoolName.trim(),
+      schoolAddress: schoolForm.schoolAddress.trim(),
+      timing: schoolForm.timing.trim(),
+      shift: schoolForm.shift.trim(),
+    };
+    const wasEditing = Boolean(editingSchoolId);
+
     setIsSubmitting(true);
     try {
-      // Create school data object
-      const schoolData = {
-        schoolName: schoolForm.schoolName.trim(),
-        schoolAddress: schoolForm.schoolAddress.trim(),
-        timing: schoolForm.timing.trim(),
-        shift: schoolForm.shift.trim(),
-        userId: user.id
-      };
+      const saved = editingSchoolId
+        ? await schoolAPI.updateSchool(editingSchoolId, schoolData)
+        : await schoolAPI.createSchool(schoolData);
 
-      console.log('Creating school with data:', schoolData);
-      
-      // Make API call to create school
-      const createdSchool = await schoolAPI.createSchool(schoolData);
-      
-      console.log('School created successfully:', createdSchool);
-      
-      // Update UI state
-      setHasSchool(true);
       setShowSchoolForm(false);
-      setShowListView(true);
-      setSchoolForm({ schoolName: '', schoolAddress: '', timing: '', shift: '' });
-      setStartTime('');
-      setEndTime('');
-      
-      // Load schools and students
-      await loadSchoolsAndStudents();
-      
-      // Show success message after UI updates
-      setTimeout(() => {
-        Alert.alert(
-          'Success', 
-          `School "${createdSchool.schoolName}" created successfully!`,
-          [{ text: 'OK', onPress: () => console.log('School creation confirmed') }]
-        );
-      }, 500);
+      resetSchoolForm();
+      setExpandedSchool(saved.id);
+      await loadAll();
+
+      Alert.alert(
+        wasEditing ? 'School updated' : 'School created',
+        wasEditing
+          ? `${saved.schoolName} has been updated.`
+          : `"${saved.schoolName}" is ready. You can add students to it now.`
+      );
     } catch (error) {
-      console.error('Error creating school:', error);
-      const errorMessage = error instanceof Error ? error.message : 'Failed to create school. Please try again.';
+      const errorMessage = error instanceof Error ? error.message : 'Failed to save the school. Please try again.';
       Alert.alert('Error', errorMessage);
     } finally {
       setIsSubmitting(false);
@@ -252,14 +298,15 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
 
   const handleCancelForm = () => {
     setShowSchoolForm(false);
-    setSchoolForm({ schoolName: '', schoolAddress: '', timing: '', shift: '' });
-    setStartTime('08:00');
-    setEndTime('14:00');
+    resetSchoolForm();
   };
 
   const handleTimeConfirm = () => {
-    const timingString = `${startTime} - ${endTime}`;
-    setSchoolForm(prev => ({ ...prev, timing: timingString }));
+    if (!(timeToMinutes(endTime) > timeToMinutes(startTime))) {
+      Alert.alert('Check the timing', 'The end time has to be after the start time.');
+      return;
+    }
+    setSchoolForm(prev => ({ ...prev, timing: `${startTime} - ${endTime}` }));
     setShowTimeModal(false);
   };
 
@@ -268,82 +315,50 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
     setShowShiftModal(false);
   };
 
-  // Load schools and their students
-  const loadSchoolsAndStudents = async () => {
-    try {
-      console.log('Loading schools for user:', user.id);
-      const schools = await schoolAPI.getUserSchools(user.id);
-      console.log('Loaded schools:', schools);
-      setUserSchools(schools);
-      
-      // Fetch students for each school
-      const studentsMap: { [key: string]: Student[] } = {};
-      for (const school of schools) {
-        try {
-          console.log('Fetching students for school:', school.id);
-          const response = await studentAPI.getSchoolStudents(school.id);
-          console.log(`Students for school ${school.id}:`, response);
-          studentsMap[school.id] = response;
-        } catch (error) {
-          console.error(`Error fetching students for school ${school.id}:`, error);
-          studentsMap[school.id] = [];
-        }
-      }
-      console.log('Final studentsMap:', studentsMap);
-      setSchoolStudents(studentsMap);
-    } catch (error) {
-      console.error('Error loading schools and students:', error);
-      Alert.alert('Error', 'Failed to load schools and students');
-    }
-  };
-
-  // Student form functions
-  const handleCreateStudent = async () => {
-    console.log('handleCreateStudent called');
-    console.log('hasSchool:', hasSchool);
-    console.log('user.id:', user.id);
-    
-    try {
-      // First, check if user has schools
-      if (!hasSchool) {
-        console.log('No school found, showing alert');
-        Alert.alert('No Schools Found', 'Please create a school first before adding students.');
-        return;
-      }
-
-      console.log('Fetching schools for user...');
-      // Fetch available schools for this user
-      const schools = await schoolAPI.getUserSchools(user.id);
-      console.log('Fetched schools:', schools);
-      
-      if (schools.length === 0) {
-        console.log('No schools returned from API');
-        Alert.alert('No Schools Found', 'Please create a school first before adding students.');
-        return;
-      }
-
-      console.log('Setting available schools and showing form');
-      setAvailableSchools(schools);
-      setStudentMode('new');
-      setShowStudentForm(true);
-    } catch (error) {
-      console.error('Error fetching schools:', error);
-      Alert.alert('Error', 'Failed to load schools. Please try again.');
-    }
-  };
-
   const resetTermPicker = () => {
     setTermStart(currentMonthYear);
     setTermDuration(4);
     setTermAmount('');
   };
 
+  // Opens the student form; from a school card that school comes preselected,
+  // and an owner with a single school never has to pick it
+  const openStudentForm = async (preselectSchoolId?: string) => {
+    if (!hasSchool) {
+      Alert.alert('No Schools Found', 'Please create a school first before adding students.');
+      return;
+    }
+
+    let schools = availableSchools;
+    try {
+      schools = await schoolAPI.getUserSchools(user.id);
+      setAvailableSchools(schools);
+    } catch {
+      // Use the list already on screen
+    }
+    if (schools.length === 0) {
+      Alert.alert('No Schools Found', 'Please create a school first before adding students.');
+      return;
+    }
+
+    const schoolId = preselectSchoolId ?? (schools.length === 1 ? schools[0].id : '');
+    setStudentForm({ ...emptyStudentForm(), schoolId });
+    resetTermPicker();
+    setStudentMode('new');
+    setShowStudentForm(true);
+  };
+
   const handleStudentFormSubmit = async () => {
     const isExisting = studentMode === 'existing';
+    const name = studentForm.name.trim();
 
     // Common fields, required either way
-    if (!studentForm.name.trim() || !studentForm.schoolId || !studentForm.contactNumber.trim() || !studentForm.paymentMode) {
-      Alert.alert('Error', 'Please fill in all fields.');
+    if (!name || !studentForm.schoolId || !studentForm.contactNumber.trim() || !studentForm.paymentMode) {
+      Alert.alert('Missing details', 'Please fill in the name, school, contact number and payment mode.');
+      return;
+    }
+    if (!isValidPhone(studentForm.contactNumber)) {
+      Alert.alert('Check the number', 'Enter a valid contact number, e.g. 98765 43210 or +91 98765 43210.');
       return;
     }
 
@@ -354,17 +369,21 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
     if (isExisting) {
       amount = parseFloat(termAmount);
       if (isNaN(amount) || amount <= 0) {
-        Alert.alert('Error', 'Please enter a valid amount for this period.');
+        Alert.alert('Check the amount', 'Please enter a valid amount for this period.');
         return;
       }
     } else {
       if (!studentForm.paymentPeriod || !studentForm.totalYearlyPayment.trim()) {
-        Alert.alert('Error', 'Please fill in all fields.');
+        Alert.alert('Missing details', 'Please choose a payment period and enter the amount.');
+        return;
+      }
+      if (!isValidISODate(studentForm.dateOfJoining)) {
+        Alert.alert('Check the date', `Enter the date of joining as YYYY-MM-DD, e.g. ${toLocalISODate()}.`);
         return;
       }
       amount = parseFloat(studentForm.totalYearlyPayment);
       if (isNaN(amount) || amount <= 0) {
-        Alert.alert('Error', 'Please enter a valid amount.');
+        Alert.alert('Check the amount', 'Please enter a valid amount.');
         return;
       }
     }
@@ -372,32 +391,25 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
     setIsSubmittingStudent(true);
     try {
       // An existing rider's billing should start from the term's first month,
-      // not their real (unknown/unregistered) join date — otherwise the
-      // automatic monthly ledger would try to back-bill months before they
-      // were ever added to the app
+      // not their real (unknown/unregistered) join date, otherwise the
+      // automatic ledger would try to back-bill months before they were added
       const dateOfJoining = isExisting
-        ? new Date(termStart.year, termStart.month - 1, 1).toISOString().split('T')[0]
+        ? toLocalISODate(new Date(termStart.year, termStart.month - 1, 1))
         : studentForm.dateOfJoining;
 
-      const studentData = {
-        name: studentForm.name.trim(),
+      const createdStudent = await studentAPI.createStudent({
+        name,
         dateOfJoining,
         schoolId: studentForm.schoolId,
-        contactNumber: studentForm.contactNumber.trim(),
+        contactNumber: normalizePhone(studentForm.contactNumber),
         paymentMode: studentForm.paymentMode,
         paymentPeriod: isExisting ? 'Custom' : studentForm.paymentPeriod,
         totalYearlyPayment: amount,
-        userId: user.id
-      };
-
-      console.log('Creating student with data:', studentData);
-
-      const createdStudent = await studentAPI.createStudent(studentData);
-
-      console.log('Student created successfully:', createdStudent);
+      });
 
       // Existing riders always get a custom term; new admissions only need
       // one when "Custom" was picked as the payment period
+      let termFailed = false;
       if (isExisting || studentForm.paymentPeriod === 'Custom') {
         try {
           await paymentAPI.createTerm({
@@ -407,40 +419,27 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
             durationMonths: termDuration,
             totalAmount: amount,
           });
-        } catch (termError) {
-          console.error('Error creating payment term:', termError);
-          Alert.alert(
-            'Student created, but payment term failed',
-            'The student was added, but the payment schedule could not be set up. You can adjust individual months from the Payments tab.'
-          );
+        } catch {
+          termFailed = true;
         }
       }
 
-      // Reset form and close modal
+      const schoolId = studentForm.schoolId;
       setShowStudentForm(false);
-      setStudentForm({
-        name: '',
-        dateOfJoining: new Date().toISOString().split('T')[0],
-        schoolId: '',
-        contactNumber: '',
-        paymentMode: '',
-        paymentPeriod: '',
-        totalYearlyPayment: ''
-      });
+      setStudentForm(emptyStudentForm());
       resetTermPicker();
+      setExpandedSchool(schoolId);
+      await loadAll();
 
-      // Reload schools and students
-      if (showListView) {
-        await loadSchoolsAndStudents();
+      if (termFailed) {
+        Alert.alert(
+          'Student added, but the payment term failed',
+          `${createdStudent.name} was added, but their payment schedule could not be set up. Open their profile and tap "Payment term" to set it.`
+        );
+      } else {
+        Alert.alert('Student added', `${createdStudent.name} has been added.`);
       }
-
-      Alert.alert(
-        'Success',
-        `Student "${createdStudent.name}" created successfully!`,
-        [{ text: 'OK', onPress: () => console.log('Student creation confirmed') }]
-      );
     } catch (error) {
-      console.error('Error creating student:', error);
       const errorMessage = error instanceof Error ? error.message : 'Failed to create student. Please try again.';
       Alert.alert('Error', errorMessage);
     } finally {
@@ -450,15 +449,7 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
 
   const handleCancelStudentForm = () => {
     setShowStudentForm(false);
-    setStudentForm({
-      name: '',
-      dateOfJoining: new Date().toISOString().split('T')[0],
-      schoolId: '',
-      contactNumber: '',
-      paymentMode: '',
-      paymentPeriod: '',
-      totalYearlyPayment: ''
-    });
+    setStudentForm(emptyStudentForm());
     resetTermPicker();
   };
 
@@ -479,30 +470,32 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
 
   const handleImportContact = async () => {
     try {
-      // Request permission to access contacts
       const { status } = await Contacts.requestPermissionsAsync();
-      
-      if (status === 'granted') {
-        // Open contacts and get selected contact
-        const contact = await Contacts.presentContactPickerAsync();
-        
-        if (contact) {
-          // Extract name and phone number from contact
-          const contactName = contact.name || '';
-          const phoneNumber = contact.phoneNumbers?.[0]?.number || '';
-          
-          // Update form with contact data
-          setStudentForm(prev => ({
-            ...prev,
-            name: contactName,
-            contactNumber: phoneNumber.replace(/\s+/g, '').replace(/[^0-9+]/g, '')
-          }));
-        }
-      } else {
+      if (status !== 'granted') {
         Alert.alert('Permission Denied', 'Please allow access to contacts to import contact information.');
+        return;
       }
-    } catch (error) {
-      console.error('Error importing contact:', error);
+
+      const contact = await Contacts.presentContactPickerAsync();
+      if (!contact) return;
+
+      const numbers = (contact.phoneNumbers ?? [])
+        .map(entry => entry.number ?? '')
+        .filter(Boolean);
+      // Prefer an Indian mobile number when the contact has several saved
+      const phoneNumber = numbers.find(number => isValidIndianMobile(number)) ?? numbers[0];
+      if (!phoneNumber) {
+        Alert.alert('No phone number', `${contact.name || 'That contact'} has no phone number saved.`);
+        return;
+      }
+
+      setStudentForm(prev => ({
+        ...prev,
+        // The contact is usually the parent, so only fill the name when it's blank
+        name: prev.name.trim() ? prev.name : (contact.name || ''),
+        contactNumber: normalizePhone(phoneNumber),
+      }));
+    } catch {
       Alert.alert('Error', 'Failed to import contact. Please try again.');
     }
   };
@@ -512,21 +505,6 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
     return selectedSchool ? selectedSchool.schoolName : '';
   };
 
-  const generateTimeOptions = () => {
-    const times = [];
-    for (let hour = 0; hour < 24; hour++) {
-      for (let minute = 0; minute < 60; minute += 30) {
-        const timeString = `${hour.toString().padStart(2, '0')}:${minute.toString().padStart(2, '0')}`;
-        times.push(timeString);
-      }
-    }
-    return times;
-  };
-
-  const timeOptions = generateTimeOptions();
-
-
-
   const handleTabPress = (tab: TabName) => {
     switch (tab) {
       case 'home':
@@ -535,13 +513,12 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
       case 'payment':
         onNavigateToPayment?.();
         break;
-      case 'create':
-        console.log('Already on Create');
-        break;
       case 'routes':
         onNavigateToRoutes?.();
         break;
-      case 'map': onNavigateToMap?.(); break;
+      case 'map':
+        onNavigateToMap?.();
+        break;
       case 'profile':
         onNavigateToProfile?.();
         break;
@@ -562,13 +539,24 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
       </View>
 
       {/* Content */}
-      <ScrollView style={styles.content} contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        style={styles.content}
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        refreshControl={
+          !showSchoolForm && !showStudentForm
+            ? <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} tintColor={colors.textSecondary} />
+            : undefined
+        }
+      >
         {showSchoolForm ? (
           // School Creation Form
           <>
             <FadeInView>
-              <Text style={styles.title}>Create School</Text>
-              <Text style={styles.subtitle}>Enter your school information</Text>
+              <Text style={styles.title}>{editingSchoolId ? 'Edit School' : 'Create School'}</Text>
+              <Text style={styles.subtitle}>
+                {editingSchoolId ? 'Update the details for this school' : 'Enter your school information'}
+              </Text>
             </FadeInView>
 
             <FadeInView delay={60} style={styles.formContainer}>
@@ -643,11 +631,9 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                   onPress={handleFormSubmit}
                   disabled={isSubmitting}
                 >
-                  {isSubmitting ? (
-                    <Text style={styles.submitButtonText}>Creating...</Text>
-                  ) : (
-                    <Text style={styles.submitButtonText}>Create School</Text>
-                  )}
+                  <Text style={styles.submitButtonText}>
+                    {isSubmitting ? 'Saving...' : editingSchoolId ? 'Save Changes' : 'Create School'}
+                  </Text>
                 </AnimatedPressable>
               </View>
             </FadeInView>
@@ -703,6 +689,8 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                   <TextInput
                     style={styles.textInput}
                     placeholder="YYYY-MM-DD"
+                    keyboardType="numbers-and-punctuation"
+                    maxLength={10}
                     value={studentForm.dateOfJoining}
                     onChangeText={(text) => setStudentForm(prev => ({ ...prev, dateOfJoining: text }))}
                     editable={!isSubmittingStudent}
@@ -733,7 +721,8 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                 <View style={styles.inputWithButtonContainer}>
                   <TextInput
                     style={[styles.textInput, styles.inputWithButton]}
-                    placeholder="Enter contact number"
+                    placeholder="e.g. 98765 43210"
+                    maxLength={16}
                     value={studentForm.contactNumber}
                     onChangeText={(text) => setStudentForm(prev => ({ ...prev, contactNumber: text }))}
                     keyboardType="phone-pad"
@@ -907,7 +896,7 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                 styles.optionCard,
                 !hasSchool && styles.disabledCard
               ]}
-              onPress={handleCreateStudent}
+              onPress={() => openStudentForm()}
               disabled={!hasSchool}
             >
               <View style={styles.cardHeader}>
@@ -984,6 +973,13 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
               </View>
             )}
 
+            {loadError && !isLoading && (
+              <View style={styles.warningBanner}>
+                <Ionicons name="cloud-offline-outline" size={16} color={colors.danger} />
+                <Text style={styles.warningText}>{loadError}. Pull down to retry.</Text>
+              </View>
+            )}
+
             {/* Schools and Students List View - Shows Below Main Options */}
             {userSchools.length > 0 && (
               <>
@@ -1029,12 +1025,31 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                           <Text style={styles.detailValue}>{school.timing}</Text>
                         </View>
 
+                        <View style={styles.schoolActions}>
+                          <AnimatedPressable
+                            style={styles.schoolActionButton}
+                            onPress={() => handleEditSchool(school)}
+                            accessibilityLabel={`Edit ${school.schoolName}`}
+                          >
+                            <Ionicons name="create-outline" size={16} color={colors.textPrimary} />
+                            <Text style={styles.schoolActionText}>Edit</Text>
+                          </AnimatedPressable>
+                          <AnimatedPressable
+                            style={styles.schoolActionButton}
+                            onPress={() => handleDeleteSchool(school)}
+                            accessibilityLabel={`Delete ${school.schoolName}`}
+                          >
+                            <Ionicons name="trash-outline" size={16} color={colors.danger} />
+                            <Text style={[styles.schoolActionText, { color: colors.danger }]}>Delete</Text>
+                          </AnimatedPressable>
+                        </View>
+
                         {/* Students List */}
                         <View style={styles.studentsSection}>
                           <View style={styles.sectionHeader}>
                             <Text style={styles.sectionTitle}>Students</Text>
                             <AnimatedPressable 
-                              onPress={handleCreateStudent}
+                              onPress={() => openStudentForm(school.id)}
                               style={styles.addStudentBtn}
                             >
                               <Ionicons name="add" size={20} color={colors.textPrimary} />
@@ -1071,7 +1086,7 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                               <Text style={styles.emptyStateText}>No students yet</Text>
                               <AnimatedPressable 
                                 style={styles.emptyStateButton}
-                                onPress={handleCreateStudent}
+                                onPress={() => openStudentForm(school.id)}
                               >
                                 <Text style={styles.emptyStateButtonText}>Add First Student</Text>
                               </AnimatedPressable>
@@ -1201,8 +1216,8 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
         animationType="fade"
         onRequestClose={() => setShowShiftModal(false)}
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.dropdownContent}>
+        <Pressable style={styles.modalOverlay} onPress={() => setShowShiftModal(false)}>
+          <Pressable style={styles.dropdownContent} onPress={() => {}} accessible={false}>
             <Text style={styles.modalTitle}>Select Shift</Text>
             {shiftOptions.map((option) => (
               <AnimatedPressable
@@ -1218,8 +1233,8 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                 )}
               </AnimatedPressable>
             ))}
-          </View>
-        </View>
+          </Pressable>
+        </Pressable>
       </Modal>
 
       {/* School Dropdown Modal */}
@@ -1229,9 +1244,10 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
         animationType="fade"
         onRequestClose={() => setShowSchoolDropdown(false)}
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.dropdownContent}>
+        <Pressable style={styles.modalOverlay} onPress={() => setShowSchoolDropdown(false)}>
+          <Pressable style={styles.dropdownContent} onPress={() => {}} accessible={false}>
             <Text style={styles.modalTitle}>Select School</Text>
+            <ScrollView>
             {availableSchools.map((school) => (
               <AnimatedPressable
                 key={school.id}
@@ -1251,8 +1267,9 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                 )}
               </AnimatedPressable>
             ))}
-          </View>
-        </View>
+            </ScrollView>
+          </Pressable>
+        </Pressable>
       </Modal>
 
       {/* Payment Mode Dropdown Modal */}
@@ -1262,8 +1279,8 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
         animationType="fade"
         onRequestClose={() => setShowPaymentModeDropdown(false)}
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.dropdownContent}>
+        <Pressable style={styles.modalOverlay} onPress={() => setShowPaymentModeDropdown(false)}>
+          <Pressable style={styles.dropdownContent} onPress={() => {}} accessible={false}>
             <Text style={styles.modalTitle}>Select Payment Mode</Text>
             {paymentModeOptions.map((mode) => (
               <AnimatedPressable
@@ -1279,8 +1296,8 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                 )}
               </AnimatedPressable>
             ))}
-          </View>
-        </View>
+          </Pressable>
+        </Pressable>
       </Modal>
 
       {/* Payment Period Dropdown Modal */}
@@ -1290,8 +1307,8 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
         animationType="fade"
         onRequestClose={() => setShowPaymentPeriodDropdown(false)}
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.dropdownContent}>
+        <Pressable style={styles.modalOverlay} onPress={() => setShowPaymentPeriodDropdown(false)}>
+          <Pressable style={styles.dropdownContent} onPress={() => {}} accessible={false}>
             <Text style={styles.modalTitle}>Select Payment Period</Text>
             {paymentPeriodOptions.map((period) => (
               <AnimatedPressable
@@ -1307,8 +1324,8 @@ const CreateScreen: React.FC<CreateScreenProps> = ({
                 )}
               </AnimatedPressable>
             ))}
-          </View>
-        </View>
+          </Pressable>
+        </Pressable>
       </Modal>
 
       {/* Bottom Navigation */}
@@ -1857,6 +1874,26 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   sectionTitle: {
     fontSize: 16,
     fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  schoolActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 12,
+  },
+  schoolActionButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  schoolActionText: {
+    fontSize: 14,
+    fontWeight: '600',
     color: colors.textPrimary,
   },
   addStudentBtn: {

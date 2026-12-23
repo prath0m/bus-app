@@ -20,8 +20,9 @@ const userSchema = new mongoose.Schema({
     unique: true,
     trim: true,
     lowercase: true,
+    // The old pattern only allowed 2-3 letter TLDs, rejecting .info, .online…
     match: [
-      /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/,
+      /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/,
       'Please enter a valid email address'
     ]
   },
@@ -82,10 +83,8 @@ const userSchema = new mongoose.Schema({
   timestamps: true // Automatically manage createdAt and updatedAt
 });
 
-// Index for performance
-userSchema.index({ email: 1 });
+// email already has a unique index from the field definition
 userSchema.index({ mobileNumber: 1 });
-userSchema.index({ ownerId: 1 });
 
 // Pre-save middleware to hash password
 userSchema.pre('save', async function(next) {
@@ -116,6 +115,30 @@ userSchema.methods.toJSON = function() {
   const user = this.toObject();
   delete user.password;
   return user;
+};
+
+// The one shape the API returns for a user (never includes the password)
+userSchema.methods.toPublic = function() {
+  const home = this.homeLocation && this.homeLocation.latitude != null
+    ? {
+        latitude: this.homeLocation.latitude,
+        longitude: this.homeLocation.longitude,
+        address: this.homeLocation.address,
+        updatedAt: this.homeLocation.updatedAt
+      }
+    : undefined;
+  return {
+    id: this._id,
+    firstName: this.firstName,
+    lastName: this.lastName,
+    email: this.email,
+    mobileNumber: this.mobileNumber,
+    busRoute: this.busRoute,
+    role: this.role,
+    homeLocation: home,
+    lastLogin: this.lastLogin,
+    createdAt: this.createdAt
+  };
 };
 
 // Static method to find user by email
