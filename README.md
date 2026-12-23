@@ -6,7 +6,7 @@ A React Native (Expo) app for school bus owners to manage schools, students and 
 
 | Role | How the account is created | What they see |
 |------|---------------------------|---------------|
-| **Owner** | On the server only: `cd backend && npm run create-owner -- --first Ramesh --last Patil --email owner@example.com --mobile 9876543210 --password secret123` (pass just `--email` to promote an existing account) | Full app: schools, students, payments, collection trend, plus the **Map** tab |
+| **Owner** | On the server only: `cd backend && npm run create-owner -- --first Ramesh --last Patil --email owner@example.com --mobile 9876543210 --password secret123` (add `--role admin` for an admin; pass just `--email` to promote an existing account) | Full app: schools, students, payments, collection trend, plus the **Map** tab |
 | **Parent** | Self sign-up in the app. Only allowed if the mobile number matches a student's contact number saved by the owner | Their children, this month's (or the next) fee, payment history, live bus location, home location |
 
 Parents are linked to children by phone number (last 10 digits), so an owner only needs to save the parent's number on the student.

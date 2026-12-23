@@ -122,6 +122,21 @@ describe('login', () => {
     assert.equal(res.status, 200);
   });
 
+  test('login picks the exact address over a look-alike', async () => {
+    // Yahoo "-tags" normalize to the same legacy spelling as the bare address
+    await User.create({
+      firstName: 'John', lastName: 'One', email: 'john@yahoo.com',
+      mobileNumber: '9876500003', password: 'first-pass', role: 'parent'
+    });
+    await User.create({
+      firstName: 'John', lastName: 'Smith', email: 'john-smith@yahoo.com',
+      mobileNumber: '9876500004', password: 'second-pass', role: 'parent'
+    });
+    const res = await request(app).post('/api/auth/login').send({ email: 'john-smith@yahoo.com', password: 'second-pass' });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.data.user.email, 'john-smith@yahoo.com');
+  });
+
   test('long top-level domains are accepted', async () => {
     const u = await User.create({
       firstName: 'A', lastName: 'B', email: 'owner@bus.online',
@@ -214,6 +229,55 @@ describe('billing schedule', () => {
     assert.equal(after[0].amountDue, 2000, 'current month uses the new fee');
     assert.equal(after[1].amountDue, 1000, 'paid month keeps its amount');
     assert.equal(after[1].status, 'Paid');
+  });
+
+  test('editing only the name leaves the bills alone', async () => {
+    // No join date given, so the stored one carries a time of day
+    const s = await createStudent(client, school.id, { dateOfJoining: undefined });
+    const [row] = await historyOf(client, s.id);
+    const now = new Date();
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+    const res = await client.put(`/api/students/${s.id}`).send({ name: 'Renamed Student', dateOfJoining: today });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const [after] = await historyOf(client, s.id);
+    assert.equal(after.id, row.id, 'the bill was not regenerated');
+  });
+
+  test('payment terms and edited amounts survive fee changes', async () => {
+    const now = new Date();
+    const quarterly = await createStudent(client, school.id, { paymentPeriod: 'Quarterly', totalYearlyPayment: 12000, dateOfJoining: monthStart(-1) });
+    await historyOf(client, quarterly.id); // bills are created when first loaded
+    const term = await client.post('/api/payments/create-term').send({
+      studentId: quarterly.id, startYear: now.getFullYear(), startMonth: now.getMonth() + 1, durationMonths: 2, totalAmount: 5000
+    });
+    assert.equal(term.status, 201, JSON.stringify(term.body));
+
+    let res = await client.put(`/api/students/${quarterly.id}`).send({ totalYearlyPayment: 24000 });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const rows = await historyOf(client, quarterly.id);
+    assert.deepEqual(rows.map((r) => r.amountDue), [2500, 2500, 3000], 'both term months kept; past bill untouched');
+
+    const monthly = await createStudent(client, school.id, { totalYearlyPayment: 12000 });
+    const [bill] = await historyOf(client, monthly.id);
+    res = await client.put(`/api/payments/${bill.id}`).send({ amountDue: 800 });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    res = await client.put(`/api/students/${monthly.id}`).send({ totalYearlyPayment: 24000 });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal((await historyOf(client, monthly.id))[0].amountDue, 800, 'the owner’s edited amount is kept');
+  });
+
+  test('switching a student to Custom clears the old schedule’s open bill', async () => {
+    const s = await createStudent(client, school.id, { totalYearlyPayment: 12000, dateOfJoining: monthStart(-1) });
+    const [current, previous] = await historyOf(client, s.id);
+    await client.put(`/api/payments/${previous.id}/mark-paid`);
+
+    const res = await client.put(`/api/students/${s.id}`).send({ paymentPeriod: 'Custom', totalYearlyPayment: 6000 });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const rows = await historyOf(client, s.id);
+    assert.equal(rows.length, 1, 'only the paid bill is left');
+    assert.equal(rows[0].id, previous.id);
+    assert.notEqual(rows[0].id, current.id);
   });
 });
 
@@ -416,5 +480,31 @@ describe('repair script', () => {
     assert.equal(applied.removed, 2);
     assert.equal(applied.keptPaid.length, 1, 'rows with money recorded are kept');
     assert.equal(await Payment.countDocuments({ studentId: student._id }), 3);
+  });
+
+  test('keeps payment terms and edited amounts', async () => {
+    const owner = await createUser();
+    const client = as(owner.token);
+    const school = await createSchool(client);
+    const s = await createStudent(client, school.id, { paymentPeriod: 'Quarterly', totalYearlyPayment: 12000, dateOfJoining: monthStart(-4) });
+    await historyOf(client, s.id); // billing months -4 and -1
+
+    // Rows saved by the old code have no `source`; insert them raw
+    const student = await Student.findById(s.id);
+    const legacyRow = (offset, amountDue) => {
+      const d = new Date(new Date().getFullYear(), new Date().getMonth() + offset, 5);
+      return { studentId: student._id, userId: student.userId, year: d.getFullYear(), month: d.getMonth() + 1, amountDue, amountPaid: 0, dueDate: d };
+    };
+    await Payment.collection.insertMany([legacyRow(-3, 3000), legacyRow(-2, 2000)]);
+    const now = new Date();
+    const term = await client.post('/api/payments/create-term').send({
+      studentId: s.id, startYear: now.getFullYear(), startMonth: now.getMonth() + 1, durationMonths: 1, totalAmount: 1500
+    });
+    assert.equal(term.status, 201, JSON.stringify(term.body));
+
+    const report = await repairLedger({ apply: true, log: () => {} });
+    assert.equal(report.removed, 1, 'only the old-bug row at the scheduled amount goes');
+    assert.equal(report.keptEdited.length, 2, 'the edited amount and the term row stay');
+    assert.equal(await Payment.countDocuments({ studentId: student._id }), 4);
   });
 });

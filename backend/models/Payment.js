@@ -46,6 +46,15 @@ const paymentSchema = new mongoose.Schema({
     type: String,
     trim: true,
     maxLength: 300
+  },
+  // Where the row came from. Only 'schedule' rows are ever regenerated or
+  // removed automatically; 'term' rows (POST /create-term) and 'manual' rows
+  // (amount edited by the owner) are left as the owner set them. Rows saved
+  // before this field existed have no value stored.
+  source: {
+    type: String,
+    enum: ['schedule', 'term', 'manual'],
+    default: 'schedule'
   }
 }, {
   timestamps: true
@@ -85,6 +94,26 @@ const PERIOD_STEP_MONTHS = {
   'Half Yearly': 6,
   Yearly: 12
 };
+
+// The amount one scheduled bill is for; must match Student#getPaymentAmount
+const scheduledAmount = (paymentPeriod, totalYearlyPayment) => {
+  switch (paymentPeriod) {
+    case 'Monthly': return Math.round(totalYearlyPayment / 12);
+    case 'Quarterly': return Math.round(totalYearlyPayment / 4);
+    case 'Half Yearly': return Math.round(totalYearlyPayment / 2);
+    default: return totalYearlyPayment;
+  }
+};
+
+// Matches rows the schedule generated that nobody has changed by hand. Rows
+// stored before `source` existed count only while they still carry the
+// schedule's amount, so edited amounts and old payment terms are kept.
+const autoRowFilter = (amountDue) => ({
+  $or: [
+    { source: 'schedule' },
+    { source: { $exists: false }, amountDue }
+  ]
+});
 
 const monthIndex = (year, month) => year * 12 + (month - 1);
 const fromMonthIndex = (index) => ({ year: Math.floor(index / 12), month: (index % 12) + 1 });
@@ -145,36 +174,48 @@ paymentSchema.statics.ensureMonthsForStudent = async function (student, targetYe
   }
 };
 
-// After a student's fee, period or join date is edited, regenerate the
-// schedule from this month on. Only rows with nothing paid are touched, so
-// recorded payments are never lost. Rows before the (new) join date that
-// were never paid are dropped too.
-paymentSchema.statics.rebuildUnpaidSchedule = async function (student, now = new Date()) {
+// After a student's fee, period or join month is edited, regenerate their
+// schedule from this month on. Only unpaid rows the schedule itself created
+// are touched: recorded payments, payment terms and amounts the owner edited
+// are all kept. Unpaid schedule rows before the (new) join month are dropped.
+// `previous` is the student's period and fee before the edit.
+paymentSchema.statics.rebuildUnpaidSchedule = async function (student, { previous = {}, now = new Date() } = {}) {
   const Payment = this;
-  if (!PERIOD_STEP_MONTHS[student.paymentPeriod]) return;
+  const previousPeriod = previous.paymentPeriod ?? student.paymentPeriod;
+  const previousFee = previous.totalYearlyPayment ?? student.totalYearlyPayment;
+  const isScheduled = Boolean(PERIOD_STEP_MONTHS[student.paymentPeriod]);
+  const wasScheduled = Boolean(PERIOD_STEP_MONTHS[previousPeriod]);
+
+  // A Custom student's rows all come from terms the owner set up
+  if (!isScheduled && !wasScheduled) return;
 
   const year = now.getFullYear();
   const month = now.getMonth() + 1;
-  const joinDate = new Date(student.dateOfJoining);
-  const joinYear = joinDate.getFullYear();
-  const joinMonth = joinDate.getMonth() + 1;
+  const range = [
+    { year: { $gt: year } },
+    { year, month: { $gte: month } }
+  ];
+  if (isScheduled) {
+    const joinDate = new Date(student.dateOfJoining);
+    const joinYear = joinDate.getFullYear();
+    const joinMonth = joinDate.getMonth() + 1;
+    range.push({ year: { $lt: joinYear } }, { year: joinYear, month: { $lt: joinMonth } });
+  }
 
+  // Switching to Custom only clears the old schedule's open bills; the
+  // owner's new payment term supplies the rest
   await Payment.deleteMany({
     studentId: student._id,
     amountPaid: { $lte: 0 },
-    $or: [
-      { year: { $gt: year } },
-      { year, month: { $gte: month } },
-      { year: { $lt: joinYear } },
-      { year: joinYear, month: { $lt: joinMonth } }
-    ]
+    $and: [{ $or: range }, autoRowFilter(scheduledAmount(previousPeriod, previousFee))]
   });
-  await Payment.ensureMonthsForStudent(student, year, month);
+  if (isScheduled) await Payment.ensureMonthsForStudent(student, year, month);
 };
 
 paymentSchema.statics.PERIOD_STEP_MONTHS = PERIOD_STEP_MONTHS;
 paymentSchema.statics.billingMonthsForStudent = billingMonthsForStudent;
 paymentSchema.statics.DUE_DAY_OF_MONTH = DUE_DAY_OF_MONTH;
+paymentSchema.statics.scheduledAmount = scheduledAmount;
 
 const Payment = mongoose.model('Payment', paymentSchema);
 
